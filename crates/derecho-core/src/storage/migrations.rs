@@ -1,0 +1,431 @@
+use rusqlite::Connection;
+
+const V1_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS raw_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    visitor_hash BLOB NOT NULL,
+    path TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    referrer_host TEXT,
+    traffic_kind TEXT NOT NULL,
+    bot_name TEXT,
+    ai_referral TEXT,
+    country TEXT,
+    viewport TEXT,
+    source TEXT NOT NULL,
+    event_name TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_raw_events_site_ts
+    ON raw_events (site_id, ts);
+
+CREATE INDEX IF NOT EXISTS idx_raw_events_site_kind_ts
+    ON raw_events (site_id, traffic_kind, ts);
+
+CREATE TABLE IF NOT EXISTS daily_visitors (
+    site_id TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    visitor_hash BLOB NOT NULL,
+    js_verified INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, day, visitor_hash)
+);
+
+CREATE TABLE IF NOT EXISTS stats_hourly (
+    site_id TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    pageviews INTEGER NOT NULL DEFAULT 0,
+    hybrid_views INTEGER NOT NULL DEFAULT 0,
+    js_only_views INTEGER NOT NULL DEFAULT 0,
+    server_only_views INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, hour_ts, path)
+);
+
+CREATE TABLE IF NOT EXISTS stats_referrers_hourly (
+    site_id TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    referrer_host TEXT NOT NULL,
+    ai_referral TEXT NOT NULL DEFAULT '',
+    hits INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, hour_ts, referrer_host, ai_referral)
+);
+
+CREATE TABLE IF NOT EXISTS stats_ai_crawlers_hourly (
+    site_id TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    bot_name TEXT NOT NULL,
+    status_class INTEGER NOT NULL,
+    hits INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, hour_ts, bot_name, status_class)
+);
+
+CREATE TABLE IF NOT EXISTS stats_bots_hourly (
+    site_id TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    bot_name TEXT NOT NULL,
+    hits INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, hour_ts, bot_name)
+);
+
+CREATE TABLE IF NOT EXISTS stats_geo_hourly (
+    site_id TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    country TEXT NOT NULL,
+    hits INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, hour_ts, country)
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id TEXT PRIMARY KEY,
+    last_seen_ts INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    spool_depth INTEGER NOT NULL DEFAULT 0,
+    events_total INTEGER NOT NULL DEFAULT 0
+);
+"#;
+
+pub fn configure_pragmas(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA mmap_size = 67108864;",
+    )
+}
+
+const V2_SCHEMA: &str = r#"
+ALTER TABLE stats_ai_crawlers_hourly ADD COLUMN verified_hits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stats_ai_crawlers_hourly ADD COLUMN spoofed_hits INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS stats_events_hourly (
+    site_id TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    event_name TEXT NOT NULL,
+    hits INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, hour_ts, event_name)
+);
+"#;
+
+const V3_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS agent_sites (
+    agent_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    last_seen_ts INTEGER NOT NULL,
+    events_total INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (agent_id, site_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_sites_site ON agent_sites (site_id, last_seen_ts DESC);
+"#;
+
+const V4_SCHEMA: &str = r#"
+ALTER TABLE raw_events ADD COLUMN region TEXT;
+ALTER TABLE raw_events ADD COLUMN city TEXT;
+ALTER TABLE raw_events ADD COLUMN browser TEXT;
+ALTER TABLE raw_events ADD COLUMN os TEXT;
+ALTER TABLE raw_events ADD COLUMN device TEXT;
+
+CREATE TABLE IF NOT EXISTS stats_geo_locations_hourly (
+    site_id TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    country TEXT NOT NULL,
+    region TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT '',
+    hits INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, hour_ts, country, region, city)
+);
+
+CREATE TABLE IF NOT EXISTS stats_clients_hourly (
+    site_id TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    browser TEXT NOT NULL DEFAULT '',
+    os TEXT NOT NULL DEFAULT '',
+    device TEXT NOT NULL DEFAULT '',
+    hits INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, hour_ts, browser, os, device)
+);
+"#;
+
+const V5_SCHEMA: &str = r#"
+ALTER TABLE raw_events ADD COLUMN utm_source TEXT;
+ALTER TABLE raw_events ADD COLUMN utm_medium TEXT;
+ALTER TABLE raw_events ADD COLUMN utm_campaign TEXT;
+
+CREATE TABLE IF NOT EXISTS stats_campaigns_hourly (
+    site_id TEXT NOT NULL,
+    hour_ts INTEGER NOT NULL,
+    utm_source TEXT NOT NULL DEFAULT '',
+    utm_medium TEXT NOT NULL DEFAULT '',
+    utm_campaign TEXT NOT NULL DEFAULT '',
+    hits INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, hour_ts, utm_source, utm_medium, utm_campaign)
+);
+"#;
+
+const V6_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    visitor_hash BLOB NOT NULL,
+    started_ts INTEGER NOT NULL,
+    last_ts INTEGER NOT NULL,
+    entry_path TEXT NOT NULL,
+    exit_path TEXT NOT NULL,
+    pageviews INTEGER NOT NULL DEFAULT 1,
+    referrer_host TEXT,
+    ai_referral TEXT,
+    utm_source TEXT,
+    utm_medium TEXT,
+    utm_campaign TEXT,
+    country TEXT,
+    region TEXT,
+    city TEXT,
+    browser TEXT,
+    os TEXT,
+    device TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_site_visitor_last ON sessions (site_id, visitor_hash, last_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_site_started ON sessions (site_id, started_ts);
+CREATE INDEX IF NOT EXISTS idx_sessions_last_ts ON sessions (last_ts);
+"#;
+
+const V7_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS db_sites (
+    id TEXT PRIMARY KEY,
+    domains_json TEXT NOT NULL,
+    ignore_paths_json TEXT NOT NULL,
+    created_ts INTEGER NOT NULL,
+    updated_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS db_goals (
+    site_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    event TEXT,
+    path TEXT,
+    created_ts INTEGER NOT NULL,
+    PRIMARY KEY (site_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS db_webhooks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL UNIQUE,
+    secret TEXT,
+    events_json TEXT NOT NULL,
+    sites_json TEXT NOT NULL,
+    created_ts INTEGER NOT NULL
+);
+"#;
+
+const V8_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS kv_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_ts INTEGER NOT NULL
+);
+"#;
+
+const MIGRATIONS: &[(i64, &str)] = &[
+    (2, V2_SCHEMA),
+    (3, V3_SCHEMA),
+    (4, V4_SCHEMA),
+    (5, V5_SCHEMA),
+    (6, V6_SCHEMA),
+    (7, V7_SCHEMA),
+    (8, V8_SCHEMA),
+];
+
+pub fn apply_migrations(conn: &Connection) -> rusqlite::Result<()> {
+    configure_pragmas(conn)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(V1_SCHEMA)?;
+    let now = chrono::Utc::now().timestamp();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+        [now],
+    )?;
+
+    for &(version, sql) in MIGRATIONS {
+        let applied: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
+            [version],
+            |r| r.get(0),
+        )?;
+        if applied == 0 {
+            tx.execute_batch(sql)?;
+            if version == 6 {
+                backfill_sessions_v6(&tx)?;
+            }
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                rusqlite::params![version, now],
+            )?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+fn backfill_sessions_v6(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let mut read_stmt = tx.prepare(
+        "SELECT site_id, visitor_hash, ts, path, referrer_host, ai_referral,
+                utm_source, utm_medium, utm_campaign, country, region, city, browser, os, device
+         FROM raw_events
+         WHERE traffic_kind = 'human' AND event_name IS NULL
+         ORDER BY site_id ASC, visitor_hash ASC, ts ASC",
+    )?;
+    let mut insert_stmt = tx.prepare(
+        "INSERT INTO sessions (
+            site_id, visitor_hash, started_ts, last_ts, entry_path, exit_path, pageviews,
+            referrer_host, ai_referral, utm_source, utm_medium, utm_campaign,
+            country, region, city, browser, os, device
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+    )?;
+
+    #[allow(clippy::type_complexity)]
+    struct PendingSession {
+        site_id: String,
+        visitor_hash: Vec<u8>,
+        started_ts: i64,
+        last_ts: i64,
+        entry_path: String,
+        exit_path: String,
+        pageviews: i64,
+        referrer_host: Option<String>,
+        ai_referral: Option<String>,
+        utm_source: Option<String>,
+        utm_medium: Option<String>,
+        utm_campaign: Option<String>,
+        country: Option<String>,
+        region: Option<String>,
+        city: Option<String>,
+        browser: Option<String>,
+        os: Option<String>,
+        device: Option<String>,
+    }
+
+    let mut cur: Option<PendingSession> = None;
+    let mut rows = read_stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let site_id: String = r.get(0)?;
+        let visitor_hash: Vec<u8> = r.get(1)?;
+        let ts: i64 = r.get(2)?;
+        let path: String = r.get(3)?;
+        let referrer_host: Option<String> = r.get(4)?;
+        let ai_referral: Option<String> = r.get(5)?;
+        let utm_source: Option<String> = r.get(6)?;
+        let utm_medium: Option<String> = r.get(7)?;
+        let utm_campaign: Option<String> = r.get(8)?;
+        let country: Option<String> = r.get(9)?;
+        let region: Option<String> = r.get(10)?;
+        let city: Option<String> = r.get(11)?;
+        let browser: Option<String> = r.get(12)?;
+        let os: Option<String> = r.get(13)?;
+        let device: Option<String> = r.get(14)?;
+
+        let same_session = cur.as_ref().is_some_and(|s| {
+            s.site_id == site_id && s.visitor_hash == visitor_hash && ts - s.last_ts <= 1800
+        });
+        if same_session {
+            if let Some(ref mut s) = cur {
+                s.last_ts = ts;
+                s.exit_path = path;
+                s.pageviews += 1;
+                if s.country.is_none() {
+                    s.country = country;
+                }
+                if s.region.is_none() {
+                    s.region = region;
+                }
+                if s.city.is_none() {
+                    s.city = city;
+                }
+                if s.browser.is_none() {
+                    s.browser = browser;
+                }
+                if s.os.is_none() {
+                    s.os = os;
+                }
+                if s.device.is_none() {
+                    s.device = device;
+                }
+            }
+        } else {
+            if let Some(s) = cur.take() {
+                insert_stmt.execute(rusqlite::params![
+                    s.site_id,
+                    s.visitor_hash,
+                    s.started_ts,
+                    s.last_ts,
+                    s.entry_path,
+                    s.exit_path,
+                    s.pageviews,
+                    s.referrer_host,
+                    s.ai_referral,
+                    s.utm_source,
+                    s.utm_medium,
+                    s.utm_campaign,
+                    s.country,
+                    s.region,
+                    s.city,
+                    s.browser,
+                    s.os,
+                    s.device,
+                ])?;
+            }
+            cur = Some(PendingSession {
+                site_id,
+                visitor_hash,
+                started_ts: ts,
+                last_ts: ts,
+                entry_path: path.clone(),
+                exit_path: path,
+                pageviews: 1,
+                referrer_host,
+                ai_referral,
+                utm_source,
+                utm_medium,
+                utm_campaign,
+                country,
+                region,
+                city,
+                browser,
+                os,
+                device,
+            });
+        }
+    }
+    if let Some(s) = cur.take() {
+        insert_stmt.execute(rusqlite::params![
+            s.site_id,
+            s.visitor_hash,
+            s.started_ts,
+            s.last_ts,
+            s.entry_path,
+            s.exit_path,
+            s.pageviews,
+            s.referrer_host,
+            s.ai_referral,
+            s.utm_source,
+            s.utm_medium,
+            s.utm_campaign,
+            s.country,
+            s.region,
+            s.city,
+            s.browser,
+            s.os,
+            s.device,
+        ])?;
+    }
+    Ok(())
+}

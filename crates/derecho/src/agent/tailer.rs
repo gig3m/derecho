@@ -1,0 +1,189 @@
+use derecho_core::classify::normalize_path_and_utm;
+use derecho_core::config::{Config, LogSourceConfig};
+use derecho_core::geo::GeoIpResolver;
+use derecho_core::hash::{DailySaltStore, utc_day};
+use derecho_core::logparse::{is_noise_hit, parse_log_line};
+use derecho_core::wire::{EventSource, IngestEvent};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+const MAX_LINES_PER_POLL: usize = 2000;
+
+#[cfg(unix)]
+fn file_inode(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_inode(_meta: &std::fs::Metadata) -> u64 {
+    0
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TailCursor {
+    pub inode: u64,
+    pub offset: u64,
+}
+
+/// Retained open file handle for draining trailing lines across log rotation.
+pub struct TailState {
+    pub cursor: TailCursor,
+    pub open_file: Option<File>,
+}
+
+/// Read up to `MAX_LINES_PER_POLL` newly appended lines from `source.path`, draining any
+/// unread tail from the previous open inode on rotation before switching to the new file.
+///
+/// Takes `prev` immutably so caller retry state is preserved intact if downstream spooling
+/// or writer enqueueing fails.
+pub fn poll_log_source(
+    source: &LogSourceConfig,
+    prev: Option<&TailState>,
+    config: &Config,
+    salts: &DailySaltStore,
+    geo: Option<&GeoIpResolver>,
+) -> std::io::Result<(Vec<IngestEvent>, TailState)> {
+    let mut events = Vec::new();
+    let mut lines_read = 0usize;
+
+    let current_file = File::open(&source.path)?;
+    let current_meta = current_file.metadata()?;
+    let current_inode = file_inode(&current_meta);
+    let current_len = current_meta.len();
+
+    let mut offset = 0u64;
+
+    if let Some(state) = prev {
+        if state.cursor.inode == current_inode && state.cursor.offset <= current_len {
+            offset = state.cursor.offset;
+        } else if state.cursor.inode != current_inode {
+            // Log rotated: drain remaining complete lines from the old open FD without
+            // mutating caller state. If we hit MAX_LINES_PER_POLL, keep the old FD open
+            // and continue draining it on the next poll before switching to the new inode.
+            if let Some(ref old_file) = state.open_file {
+                let mut old_offset = state.cursor.offset;
+                read_lines_into(
+                    old_file,
+                    &mut old_offset,
+                    source,
+                    config,
+                    salts,
+                    geo,
+                    &mut events,
+                    &mut lines_read,
+                )?;
+                if lines_read >= MAX_LINES_PER_POLL {
+                    return Ok((
+                        events,
+                        TailState {
+                            cursor: TailCursor {
+                                inode: state.cursor.inode,
+                                offset: old_offset,
+                            },
+                            open_file: Some(old_file.try_clone()?),
+                        },
+                    ));
+                }
+            }
+            offset = 0;
+        }
+    }
+
+    read_lines_into(
+        &current_file,
+        &mut offset,
+        source,
+        config,
+        salts,
+        geo,
+        &mut events,
+        &mut lines_read,
+    )?;
+
+    Ok((
+        events,
+        TailState {
+            cursor: TailCursor {
+                inode: current_inode,
+                offset,
+            },
+            open_file: Some(current_file),
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_lines_into(
+    file: &File,
+    offset: &mut u64,
+    source: &LogSourceConfig,
+    config: &Config,
+    salts: &DailySaltStore,
+    geo: Option<&GeoIpResolver>,
+    events: &mut Vec<IngestEvent>,
+    lines_read: &mut usize,
+) -> std::io::Result<()> {
+    let mut cloned = file.try_clone()?;
+    cloned.seek(SeekFrom::Start(*offset))?;
+    let mut reader = BufReader::new(cloned);
+    let mut line = String::new();
+
+    while *lines_read < MAX_LINES_PER_POLL {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || !line.ends_with('\n') {
+            break;
+        }
+        *offset += n as u64;
+        *lines_read += 1;
+
+        let Some(hit) = parse_log_line(source.format, &line) else {
+            continue;
+        };
+
+        let site_id = config
+            .site_for_host(&hit.host, &source.default_site_id)
+            .to_string();
+        let site_cfg = config.site(&site_id);
+        let ignore_paths = site_cfg.map(|s| s.ignore_paths.as_slice()).unwrap_or(&[]);
+        let mut own_domains: Vec<String> = site_cfg.map(|s| s.domains.clone()).unwrap_or_default();
+        let req_host = hit.host.split(':').next().unwrap_or("").trim();
+        if !req_host.is_empty() && !own_domains.iter().any(|d| d.eq_ignore_ascii_case(req_host)) {
+            own_domains.push(req_host.to_string());
+        }
+
+        let (path, _) = normalize_path_and_utm(&hit.uri);
+        if is_noise_hit(&hit, &path, ignore_paths) {
+            continue;
+        }
+
+        let day = utc_day(hit.ts);
+        let salt = salts.get_or_create(&site_id, day);
+        if let Some(ev) = derecho_core::client::enrich_hit(
+            config,
+            geo,
+            &salt,
+            derecho_core::client::RawHit {
+                site_id,
+                site_domains: &own_domains,
+                ignore_paths,
+                ts: hit.ts,
+                ip: &hit.ip,
+                user_agent: &hit.user_agent,
+                raw_path: &hit.uri,
+                raw_referer: hit.referer.as_deref(),
+                status: hit.status,
+                bytes: hit.bytes,
+                viewport: None,
+                event_name: None,
+                source: EventSource::Server,
+                apply_log_human_filter: true,
+            },
+        ) {
+            events.push(ev);
+        }
+    }
+
+    Ok(())
+}

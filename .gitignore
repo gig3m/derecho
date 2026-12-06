@@ -1,0 +1,12 @@
+/target
+/dist
+**/*.rs.bk
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+derecho.toml
+.env
+TASKS.md

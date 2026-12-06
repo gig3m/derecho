@@ -1,0 +1,219 @@
+use crate::agent::spool::LocalSpool;
+use derecho_core::config::{Config, Mode};
+use reqwest::header::AUTHORIZATION;
+use serde::Serialize;
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Debug, Serialize)]
+pub struct CheckItem {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub mode: Mode,
+    pub checks: Vec<CheckItem>,
+}
+
+pub async fn run_doctor(config_path: &Path, json_output: bool) -> anyhow::Result<bool> {
+    let mut checks = Vec::new();
+
+    let cfg = match Config::from_file(config_path) {
+        Ok(c) => {
+            checks.push(CheckItem {
+                name: "config".into(),
+                ok: true,
+                detail: format!("loaded valid config from {}", config_path.display()),
+            });
+            c
+        }
+        Err(e) => {
+            checks.push(CheckItem {
+                name: "config".into(),
+                ok: false,
+                detail: e.to_string(),
+            });
+            let report = DoctorReport {
+                ok: false,
+                mode: Mode::Standalone,
+                checks,
+            };
+            print_doctor(&report, json_output);
+            return Ok(false);
+        }
+    };
+
+    // Check database access in standalone / server modes.
+    if matches!(cfg.mode, Mode::Standalone | Mode::Server) {
+        let db_ok = if cfg.server.db_path.exists() {
+            derecho_core::storage::SqliteStore::open_readonly(&cfg.server.db_path)
+                .map(|_| format!("readable SQLite DB at {}", cfg.server.db_path.display()))
+                .map_err(|e| e.to_string())
+        } else {
+            let parent = cfg
+                .server
+                .db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if parent.exists() {
+                Ok(format!(
+                    "DB not yet created; parent dir {} exists",
+                    parent.display()
+                ))
+            } else {
+                Err(format!(
+                    "parent directory {} does not exist",
+                    parent.display()
+                ))
+            }
+        };
+        checks.push(CheckItem {
+            name: "sqlite_db".into(),
+            ok: db_ok.is_ok(),
+            detail: db_ok.unwrap_or_else(|e| e),
+        });
+    }
+
+    // Check optional GeoIP database if configured for the active mode.
+    let active_geo = match cfg.mode {
+        Mode::Agent => cfg.agent.geoip_db_path.as_deref(),
+        Mode::Server => cfg.server.geoip_db_path.as_deref(),
+        Mode::Standalone => cfg
+            .server
+            .geoip_db_path
+            .as_deref()
+            .or(cfg.agent.geoip_db_path.as_deref()),
+    };
+    if let Some(geo_path) = active_geo {
+        match derecho_core::geo::GeoIpResolver::open(geo_path) {
+            Ok(_) => checks.push(CheckItem {
+                name: "geoip_db".into(),
+                ok: true,
+                detail: format!("loaded valid MMDB at {}", geo_path.display()),
+            }),
+            Err(e) => checks.push(CheckItem {
+                name: "geoip_db".into(),
+                ok: false,
+                detail: format!("{}: {e}", geo_path.display()),
+            }),
+        }
+    }
+
+    // Check log sources in agent / standalone modes.
+    for src in &cfg.agent.sources {
+        let name = format!("log_source:{}", src.path.display());
+        match std::fs::File::open(&src.path) {
+            Ok(f) => {
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                checks.push(CheckItem {
+                    name,
+                    ok: true,
+                    detail: format!("readable ({len} bytes)"),
+                });
+            }
+            Err(e) => checks.push(CheckItem {
+                name,
+                ok: false,
+                detail: format!("cannot open: {e}"),
+            }),
+        }
+    }
+
+    // Check local spool & hub connectivity in agent mode.
+    if cfg.mode == Mode::Agent {
+        match LocalSpool::open(&cfg.agent.spool_path, cfg.agent.spool_max_mb) {
+            Ok(spool) => {
+                let depth = spool.depth().unwrap_or(0);
+                checks.push(CheckItem {
+                    name: "agent_spool".into(),
+                    ok: true,
+                    detail: format!(
+                        "spool OK at {} ({depth} pending events)",
+                        cfg.agent.spool_path.display()
+                    ),
+                });
+            }
+            Err(e) => checks.push(CheckItem {
+                name: "agent_spool".into(),
+                ok: false,
+                detail: e.to_string(),
+            }),
+        }
+
+        let hub_url = cfg.agent.hub_url.trim_end_matches('/');
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+
+        match client.get(format!("{hub_url}/healthz")).send().await {
+            Ok(r) if r.status().is_success() => checks.push(CheckItem {
+                name: "hub_healthz".into(),
+                ok: true,
+                detail: format!("{hub_url}/healthz returned {}", r.status()),
+            }),
+            Ok(r) => checks.push(CheckItem {
+                name: "hub_healthz".into(),
+                ok: false,
+                detail: format!("{hub_url}/healthz returned {}", r.status()),
+            }),
+            Err(e) => checks.push(CheckItem {
+                name: "hub_healthz".into(),
+                ok: false,
+                detail: format!("unreachable: {e}"),
+            }),
+        }
+
+        // Probe /ingest/v1/bot-ips so auth validation does not depend on any specific site ID.
+        let mut auth_req = client.get(format!("{hub_url}/ingest/v1/bot-ips"));
+        if !cfg.agent.token.is_empty() {
+            auth_req = auth_req.header(AUTHORIZATION, format!("Bearer {}", cfg.agent.token));
+        }
+        match auth_req.send().await {
+            Ok(r) if r.status().is_success() => checks.push(CheckItem {
+                name: "hub_auth".into(),
+                ok: true,
+                detail: "agent token accepted by hub".into(),
+            }),
+            Ok(r) => checks.push(CheckItem {
+                name: "hub_auth".into(),
+                ok: false,
+                detail: format!("hub rejected auth with {}", r.status()),
+            }),
+            Err(e) => checks.push(CheckItem {
+                name: "hub_auth".into(),
+                ok: false,
+                detail: format!("request failed: {e}"),
+            }),
+        }
+    }
+
+    let ok = checks.iter().all(|c| c.ok);
+    let report = DoctorReport {
+        ok,
+        mode: cfg.mode,
+        checks,
+    };
+    print_doctor(&report, json_output);
+    Ok(ok)
+}
+
+fn print_doctor(report: &DoctorReport, json_output: bool) {
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(report).unwrap());
+        return;
+    }
+    println!(
+        "derecho doctor ({:?}): {}",
+        report.mode,
+        if report.ok { "OK" } else { "FAILED" }
+    );
+    for c in &report.checks {
+        let icon = if c.ok { "✓" } else { "✗" };
+        println!("  {icon} {:24} {}", c.name, c.detail);
+    }
+}

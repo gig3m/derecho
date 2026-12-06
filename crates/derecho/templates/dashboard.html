@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>derecho: {{ site_id }}</title>
+  <link rel="icon" href="/favicon.ico" sizes="32x32" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#141619" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="derecho" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a href="/?hours={{ hours }}" class="wordmark" title="All sites overview">derecho<span class="wordmark-slash">/</span></a>
+      <div class="site-select-wrap">
+        <select id="site-select" class="site-select" aria-label="Select site">
+          <option value="all">All sites</option>
+          {% for s in sites %}
+          <option value="{{ s }}" {% if s.as_str() == site_id.as_str() %}selected{% endif %}>{{ s }}</option>
+          {% endfor %}
+        </select>
+        <svg class="site-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9"></polyline>
+        </svg>
+      </div>
+      <a href="/?hours={{ hours }}" class="nav-link">Overview</a>
+      <a href="/settings?site={{ site_id }}#site-{{ site_id }}" class="nav-link">Settings</a>
+      {% if !is_log_only && report.live_visitors > 0 %}
+      <span class="live-pill" title="Active browser-verified visitors in the last 5 minutes">
+        <span class="status-dot" aria-hidden="true"></span>{{ report.live_visitors }} online
+      </span>
+      {% endif %}
+    </div>
+    <div class="topbar-right">
+      <nav class="segmented" aria-label="Time range">
+        <a href="{{ self.url_hours(24) }}" class="{% if hours == 24 %}active{% endif %}">24h</a>
+        <a href="{{ self.url_hours(168) }}" class="{% if hours == 168 %}active{% endif %}">7d</a>
+        <a href="{{ self.url_hours(720) }}" class="{% if hours == 720 %}active{% endif %}">30d</a>
+        <a href="{{ self.url_hours(2160) }}" class="{% if hours == 2160 %}active{% endif %}">90d</a>
+      </nav>
+      <button id="theme-toggle" class="icon-btn" type="button" title="Toggle color theme" aria-label="Toggle color theme">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+      </button>
+      {% if has_auth %}
+      <a href="/logout" class="signout-link">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+          <polyline points="16 17 21 12 16 7"></polyline>
+          <line x1="21" y1="12" x2="9" y2="12"></line>
+        </svg>
+        <span>Sign out</span>
+      </a>
+      {% endif %}
+    </div>
+  </header>
+
+  <main class="wrap">
+    {% if !active_filters.is_empty() %}
+    <div class="filter-bar" role="status">
+      <span class="muted">Filtered by:</span>
+      {% for (k, v) in active_filters %}
+      <span class="filter-chip mono">{{ k }}={{ v }}</span>
+      {% endfor %}
+      <a href="/?site={{ site_id }}&hours={{ hours }}&activity={{ activity_filter }}" class="nav-link">Clear</a>
+    </div>
+    {% endif %}
+
+    {% if is_log_only %}
+    <div class="mode-banner" role="note">
+      <span class="cap-badge cap-server">Logs only</span>
+      <span>Showing log requests — no browser script (<code class="mono">d.js</code>) beacons received in this window. Add <code class="mono">d.js</code> for verified Pageviews, Visitors, and Sessions.</span>
+    </div>
+    {% endif %}
+
+    <section class="stage" aria-label="Traffic overview">
+      <div class="kpi-strip">
+        <div class="kpi" title="{{ report.overview.hybrid_views }} log + browser, {{ report.overview.js_only_views }} browser-only">
+          <div class="kpi-label">Pageviews {% if !is_log_only %}{% if let Some(d) = pv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}{% endif %}</div>
+          {% if is_log_only %}
+          <div class="kpi-val muted">&mdash;</div>
+          <div class="kpi-sub">Requires d.js</div>
+          {% else %}
+          <div class="kpi-val human">{{ report.overview.pageviews }}</div>
+          <div class="kpi-sub">{{ report.sessions.format_pages_per_visit() }} per visit</div>
+          {% endif %}
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Visitors {% if !is_log_only %}{% if let Some(d) = uv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}{% endif %}</div>
+          {% if is_log_only %}
+          <div class="kpi-val muted">&mdash;</div>
+          <div class="kpi-sub">Requires d.js</div>
+          {% else %}
+          <div class="kpi-val">{{ report.overview.unique_visitors }}</div>
+          <div class="kpi-sub">{{ report.sessions.visits }} visits · {{ report.sessions.bounce_rate_pct }}% bounce · {{ report.sessions.format_duration() }}</div>
+          {% endif %}
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">AI referrals {% if let Some(d) = ai_ref_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-val ai">{{ report.overview.ai_referral_views }}</div>
+          <div class="kpi-sub">From AI search</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">AI crawlers {% if let Some(d) = ai_crawl_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-val ai">{{ report.overview.ai_crawler_hits }}</div>
+          <div class="kpi-sub">LLM bots &amp; fetchers</div>
+        </div>
+        <div class="kpi" title="{{ unverified_requests }} unverified browser-like requests, {{ automated_requests }} automated/monitor/crawler requests">
+          <div class="kpi-label">Log requests {% if let Some(d) = req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-val">{{ server_requests }}</div>
+          <div class="kpi-sub">{{ unverified_requests }} unverified · {{ automated_requests }} automated</div>
+        </div>
+      </div>
+
+      <div class="chart-section">
+        <div class="section-head">
+          <h2>{% if is_log_only %}Hourly log requests{% else %}Hourly traffic{% endif %}</h2>
+          <div class="legend">
+            {% if is_log_only %}
+            <span class="legend-item"><span class="swatch req"></span>Unverified requests</span>
+            {% else %}
+            <span class="legend-item"><span class="swatch human"></span>Verified pageviews</span>
+            {% endif %}
+            <span class="legend-item"><span class="swatch ai"></span>AI crawlers</span>
+          </div>
+        </div>
+        {% if report.timeseries.is_empty() %}
+        <p class="empty">No traffic recorded in this time window yet.</p>
+        {% else %}
+        <div class="chart-wrap">
+          <canvas id="ts-chart" data-mode="{% if is_log_only %}requests{% else %}visits{% endif %}" data-series="{{ timeseries_json }}"></canvas>
+          <div id="chart-tooltip" class="chart-tooltip" role="status" aria-live="polite"></div>
+        </div>
+        {% endif %}
+      </div>
+    </section>
+
+    <div class="grid-2">
+      <section class="block">
+        <h2>{% if is_log_only %}Top requested paths{% else %}Top pages{% endif %}</h2>
+        {% if report.top_pages.is_empty() %}
+        <p class="empty">{% if is_log_only %}No log requests recorded yet.{% else %}No verified pageviews recorded yet.{% endif %}</p>
+        {% else %}
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Path</th>
+                <th class="num">{% if is_log_only %}Requests{% else %}Views{% endif %}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in report.top_pages %}
+              <tr>
+                <td class="path-cell mono" title="{{ row.path }}">
+                  <span class="bar-fill" style="width: {{ row.pageviews * 100 / max_pageviews }}%"></span>
+                  <a href="{{ self.url_filter("page", row.path) }}" class="path-label drill-link">{{ row.path }}</a>
+                </td>
+                <td class="num" title="{{ row.hybrid_views }} browser + logs, {{ row.server_only_views }} logs-only, {{ row.js_only_views }} browser-only">{{ row.pageviews }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+
+      <section class="block">
+        <h2>Top referrers</h2>
+        {% if report.top_referrers.is_empty() %}
+        <p class="empty">No external referrers recorded yet.</p>
+        {% else %}
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th class="num">Hits</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in report.top_referrers %}
+              <tr>
+                <td class="mono">
+                  <a href="{{ self.url_filter("ref", row.referrer_host) }}" class="drill-link">{{ row.referrer_host }}</a>
+                  {% if let Some(ai) = row.ai_referral %}<span class="ai-note">{{ ai }}</span>{% endif %}
+                </td>
+                <td class="num">{{ row.hits }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+    </div>
+
+    <div class="grid-2">
+      <section class="block">
+        <h2>AI crawlers</h2>
+        {% if report.ai_crawlers.is_empty() %}
+        <p class="empty">No AI crawler hits recorded yet.</p>
+        {% else %}
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Crawler</th>
+                <th class="num">Hits</th>
+                <th class="num">Verified</th>
+                <th class="num">2xx</th>
+                <th class="num">4xx</th>
+                <th class="num">Bytes</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in report.ai_crawlers %}
+              <tr>
+                <td class="mono">{{ row.bot_name }}</td>
+                <td class="num">{{ row.hits }}</td>
+                <td class="num muted">
+                  {% if row.verified_hits > 0 && row.spoofed_hits == 0 %}verified{% else if row.spoofed_hits > 0 && row.verified_hits == 0 %}spoofed{% else if row.verified_hits > 0 || row.spoofed_hits > 0 %}{{ row.verified_hits }}/{{ row.hits }}{% else %}unlisted{% endif %}
+                </td>
+                <td class="num muted">{{ row.status_2xx }}</td>
+                <td class="num muted">{{ row.status_4xx }}</td>
+                <td class="num muted" data-bytes="{{ row.bytes }}">{{ row.bytes }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+
+      <section class="block">
+        <h2>Connected agents</h2>
+        {% if report.agents.is_empty() %}
+        <p class="empty">No remote agents reported for this site yet.</p>
+        {% else %}
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Agent</th>
+                <th>Version</th>
+                <th class="num">Spool</th>
+                <th class="num">Events</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for a in report.agents %}
+              <tr>
+                <td class="mono"><span class="status-dot" aria-hidden="true"></span>{{ a.agent_id }}</td>
+                <td class="mono muted">{{ a.version }}</td>
+                <td class="num muted">{{ a.spool_depth }}</td>
+                <td class="num">{{ a.events_total }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+    </div>
+
+    {% if !report.top_events.is_empty() %}
+    <section class="block" style="margin-bottom: 28px">
+      <h2>Custom events</h2>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Event</th>
+              <th class="num">Hits</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in report.top_events %}
+            <tr>
+              <td class="mono">{{ row.event_name }}</td>
+              <td class="num">{{ row.hits }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
+
+    <div class="grid-2" style="margin-bottom: 28px">
+      <section class="block">
+        <h2>Locations</h2>
+        {% if !report.geo_locations.is_empty() %}
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Location</th>
+                <th class="num">Hits</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in report.geo_locations %}
+              <tr>
+                <td><a href="{{ self.url_location(row.country, row.city) }}" class="drill-link">{{ row.format_label() }}</a></td>
+                <td class="num">{{ row.hits }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else if !report.geo.is_empty() %}
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Country</th>
+                <th class="num">Hits</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in report.geo %}
+              <tr>
+                <td class="mono">{{ row.country }}</td>
+                <td class="num">{{ row.hits }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}
+        <p class="empty">No geographic data recorded yet.</p>
+        {% endif %}
+      </section>
+
+      <section class="block">
+        <h2>Clients</h2>
+        {% if report.browsers.is_empty() && report.operating_systems.is_empty() && report.devices.is_empty() %}
+        <p class="empty">No browser or device data recorded yet.</p>
+        {% else %}
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Browser</th>
+                <th class="num">Hits</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in report.browsers %}
+              <tr>
+                <td><a href="{{ self.url_filter("browser", row.name) }}" class="drill-link">{{ row.name }}</a></td>
+                <td class="num">{{ row.hits }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% if !report.operating_systems.is_empty() || !report.devices.is_empty() %}
+        <div class="grid-2" style="margin-top: 14px; gap: 14px">
+          <table>
+            <thead>
+              <tr>
+                <th>OS</th>
+                <th class="num">Hits</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in report.operating_systems %}
+              <tr>
+                <td><a href="{{ self.url_filter("os", row.name) }}" class="drill-link">{{ row.name }}</a></td>
+                <td class="num">{{ row.hits }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+          <table>
+            <thead>
+              <tr>
+                <th>Device</th>
+                <th class="num">Hits</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in report.devices %}
+              <tr>
+                <td><a href="{{ self.url_filter("device", row.name) }}" class="drill-link">{{ row.name }}</a></td>
+                <td class="num">{{ row.hits }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+        {% endif %}
+      </section>
+    </div>
+
+    {% if !report.goals.is_empty() %}
+    <section class="block" style="margin-bottom: 28px" aria-label="Goals">
+      <h2>Goals</h2>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Goal</th>
+              <th>Trigger</th>
+              <th class="num">Conversions</th>
+              <th class="num">Visitors</th>
+              <th class="num">CR</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for g in report.goals %}
+            <tr>
+              <td><strong>{{ g.name }}</strong></td>
+              <td class="mono muted">{% if g.kind == "event" %}event: {% endif %}{{ g.target }}</td>
+              <td class="num">{{ g.conversions }}</td>
+              <td class="num">{{ g.unique_visitors }}</td>
+              <td class="num {% if g.conversions > 0 %}delta-up{% else %}muted{% endif %}">{{ g.format_rate() }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
+
+    {% if !report.campaigns.is_empty() %}
+    <section class="block" style="margin-bottom: 28px">
+      <h2>Campaigns (UTM)</h2>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Source / Medium / Campaign</th>
+              <th class="num">Hits</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in report.campaigns %}
+            <tr>
+              <td class="mono">{{ row.format_label() }}</td>
+              <td class="num">{{ row.hits }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
+
+    <section class="block" id="recent">
+      <div class="block-head">
+        <h2>Recent activity</h2>
+        <div class="segmented" role="group" aria-label="Activity filter">
+          <a href="{{ self.url_activity("visits") }}" class="{% if activity_filter == "visits" %}active{% endif %}">Visits</a>
+          <a href="{{ self.url_activity("requests") }}" class="{% if activity_filter == "requests" %}active{% endif %}">Requests</a>
+          <a href="{{ self.url_activity("all") }}" class="{% if activity_filter == "all" %}active{% endif %}">All</a>
+        </div>
+      </div>
+      {% if recent_events.is_empty() %}
+      <p class="empty">No matching recent events recorded yet.</p>
+      {% else %}
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Path</th>
+              <th>Location</th>
+              <th>Client</th>
+              <th>Referrer</th>
+              <th>Capture</th>
+              <th class="num">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for ev in recent_events %}
+            <tr class="{% if ev.traffic_kind == "human" && (ev.source == "hybrid" || ev.source == "js") %}row-human{% else if ev.traffic_kind == "human" %}row-unverified{% else if ev.traffic_kind == "ai_crawler" %}row-ai{% else %}row-bot{% endif %}">
+              <td class="muted" data-ts="{{ ev.ts }}">{{ ev.ts }}</td>
+              <td class="mono">{{ ev.path }}</td>
+              <td class="muted">{{ ev.format_location() }}</td>
+              <td class="mono"><span class="kind-dot {% if ev.traffic_kind == "human" && (ev.source == "server" || ev.source == "pixel") %}unverified{% else %}{{ ev.traffic_kind }}{% endif %}" aria-hidden="true"></span>{{ ev.format_client() }}</td>
+              <td class="mono muted">
+                {% if let Some(ai) = ev.ai_referral %}<span class="ai-note">{{ ai }}</span> {% endif %}{% if let Some(r) = ev.referrer_host %}{{ r }}{% else if ev.traffic_kind == "ai_crawler" %}<span class="ai-note">AI crawler</span>{% else if ev.traffic_kind != "human" %}automated{% else %}direct{% endif %}
+              </td>
+              <td><span class="cap-badge cap-{{ ev.source }}" title="{{ ev.source_tooltip() }}">{{ ev.source_label() }}</span></td>
+              <td class="num {% if ev.status >= 400 %}status-err{% else %}muted{% endif %}">{{ ev.status }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if recent_page > 1 || recent_has_next %}
+      <div class="pager">
+        {% if recent_page > 1 %}
+        <a href="{{ self.url_recent_prev() }}" class="pager-btn">&larr; Newer</a>
+        {% else %}
+        <span class="pager-btn disabled">&larr; Newer</span>
+        {% endif %}
+        <span class="muted">Page {{ recent_page }}</span>
+        {% if recent_has_next %}
+        <a href="{{ self.url_recent_next() }}" class="pager-btn">Older &rarr;</a>
+        {% else %}
+        <span class="pager-btn disabled">Older &rarr;</span>
+        {% endif %}
+      </div>
+      {% endif %}
+      {% endif %}
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    derecho/ · <a href="/?hours={{ hours }}">All sites</a> · <a href="/settings?site={{ site_id }}#site-{{ site_id }}">Site settings</a>
+  </footer>
+
+  <script src="/assets/chart.js"></script>
+</body>
+</html>

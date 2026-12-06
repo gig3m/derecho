@@ -1,0 +1,622 @@
+use crate::dedup::{BurstScannerDetector, SlidingDeduplicator};
+use crate::hash::utc_day;
+use crate::storage::migrations::apply_migrations;
+use crate::wire::{EventSource, IngestEvent, TrafficKind};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+pub enum WriterMsg {
+    Events(Vec<IngestEvent>),
+    AgentHeartbeat {
+        agent_id: String,
+        version: String,
+        spool_depth: u64,
+        events_count: usize,
+        site_counts: Vec<(String, usize)>,
+        seen_at: i64,
+    },
+    /// Drain all pending dedup + buffered events to SQLite and signal completion.
+    Flush(SyncSender<()>),
+    /// Drain everything and exit the writer thread cleanly.
+    Shutdown(SyncSender<()>),
+}
+
+#[derive(Debug, Clone)]
+pub struct WriterConfig {
+    pub db_path: PathBuf,
+    pub flush_interval_ms: u64,
+    pub flush_batch_size: usize,
+    pub dedup_window_secs: i64,
+    pub retention_days: u32,
+}
+
+pub struct WriterHandle {
+    tx: SyncSender<WriterMsg>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WriterHandle {
+    pub fn spawn(cfg: WriterConfig) -> rusqlite::Result<Self> {
+        // Ensure parent directory exists and migrations succeed synchronously before returning.
+        if let Some(parent) = cfg.db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(&cfg.db_path)?;
+        apply_migrations(&conn)?;
+
+        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(8192);
+        let join = thread::Builder::new()
+            .name("derecho-writer".to_string())
+            .spawn(move || run_writer_loop(conn, rx, cfg))
+            .expect("failed to spawn derecho-writer thread");
+
+        Ok(Self {
+            tx,
+            join: Some(join),
+        })
+    }
+
+    /// Non-blocking enqueue into the bounded ingestion channel.
+    /// Returns `false` if the channel is full (backpressure).
+    pub fn try_send_events(&self, events: Vec<IngestEvent>) -> bool {
+        if events.is_empty() {
+            return true;
+        }
+        self.tx.try_send(WriterMsg::Events(events)).is_ok()
+    }
+
+    pub fn try_send_heartbeat(
+        &self,
+        agent_id: String,
+        version: String,
+        spool_depth: u64,
+        events_count: usize,
+        site_counts: Vec<(String, usize)>,
+        seen_at: i64,
+    ) {
+        let _ = self.tx.try_send(WriterMsg::AgentHeartbeat {
+            agent_id,
+            version,
+            spool_depth,
+            events_count,
+            site_counts,
+            seen_at,
+        });
+    }
+
+    /// Force-flush all pending deduplication buffers and queued events to SQLite.
+    pub fn flush_blocking(&self) {
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if self.tx.send(WriterMsg::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv();
+        }
+    }
+
+    pub fn shutdown(mut self) {
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if self.tx.send(WriterMsg::Shutdown(done_tx)).is_ok() {
+            let _ = done_rx.recv();
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for WriterHandle {
+    fn drop(&mut self) {
+        if let Some(j) = self.join.take() {
+            let (done_tx, done_rx) = mpsc::sync_channel(1);
+            if self.tx.send(WriterMsg::Shutdown(done_tx)).is_ok() {
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+            let _ = j.join();
+        }
+    }
+}
+
+fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: WriterConfig) {
+    let flush_interval = Duration::from_millis(cfg.flush_interval_ms.max(50));
+    let mut dedup = SlidingDeduplicator::new(cfg.dedup_window_secs);
+    let mut burst = BurstScannerDetector::default();
+    let mut ready_buf: Vec<IngestEvent> = Vec::with_capacity(cfg.flush_batch_size);
+    let mut last_flush = Instant::now();
+    let mut last_dedup_drain = Instant::now();
+    let mut last_prune = Instant::now();
+    let max_retry_buf = (cfg.flush_batch_size * 10).max(10_000);
+
+    // Initial prune on startup.
+    if let Err(e) = prune_old_raw_events(&conn, cfg.retention_days) {
+        tracing::warn!(error = %e, "failed initial raw_events retention prune");
+    }
+
+    loop {
+        let timeout = flush_interval.saturating_sub(last_flush.elapsed());
+        match rx.recv_timeout(timeout) {
+            Ok(WriterMsg::Events(events)) => {
+                let now_ts = Utc::now().timestamp();
+                for ev in events {
+                    burst.record_verified(&ev);
+                    if let Some(mut ready) = dedup.push(ev, now_ts) {
+                        burst.observe_and_classify(&mut ready);
+                        ready_buf.push(ready);
+                    }
+                }
+                // Drain expired dedup entries even under sustained traffic.
+                if last_dedup_drain.elapsed() >= flush_interval {
+                    for mut ready in dedup.drain_expired(now_ts) {
+                        burst.observe_and_classify(&mut ready);
+                        ready_buf.push(ready);
+                    }
+                    last_dedup_drain = Instant::now();
+                }
+                if ready_buf.len() >= cfg.flush_batch_size || last_flush.elapsed() >= flush_interval
+                {
+                    flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                    last_flush = Instant::now();
+                }
+                if last_prune.elapsed() >= Duration::from_secs(3600) {
+                    if let Err(e) = prune_old_raw_events(&conn, cfg.retention_days) {
+                        tracing::warn!(error = %e, "failed periodic raw_events retention prune");
+                    }
+                    last_prune = Instant::now();
+                }
+            }
+            Ok(WriterMsg::AgentHeartbeat {
+                agent_id,
+                version,
+                spool_depth,
+                events_count,
+                site_counts,
+                seen_at,
+            }) => {
+                if let Err(e) = upsert_agent_heartbeat(
+                    &conn,
+                    &agent_id,
+                    &version,
+                    spool_depth,
+                    events_count,
+                    &site_counts,
+                    seen_at,
+                ) {
+                    tracing::warn!(error = %e, agent_id, "failed to record agent heartbeat");
+                }
+            }
+            Ok(WriterMsg::Flush(done)) => {
+                for mut ready in dedup.drain_all() {
+                    burst.observe_and_classify(&mut ready);
+                    ready_buf.push(ready);
+                }
+                flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                last_flush = Instant::now();
+                last_dedup_drain = Instant::now();
+                let _ = done.send(());
+            }
+            Ok(WriterMsg::Shutdown(done)) => {
+                for mut ready in dedup.drain_all() {
+                    burst.observe_and_classify(&mut ready);
+                    ready_buf.push(ready);
+                }
+                flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                let _ = done.send(());
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let now_ts = Utc::now().timestamp();
+                for mut ready in dedup.drain_expired(now_ts) {
+                    burst.observe_and_classify(&mut ready);
+                    ready_buf.push(ready);
+                }
+                last_dedup_drain = Instant::now();
+                if !ready_buf.is_empty() {
+                    flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                }
+                last_flush = Instant::now();
+
+                if last_prune.elapsed() >= Duration::from_secs(3600) {
+                    if let Err(e) = prune_old_raw_events(&conn, cfg.retention_days) {
+                        tracing::warn!(error = %e, "failed periodic raw_events retention prune");
+                    }
+                    last_prune = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                ready_buf.extend(dedup.drain_all());
+                flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                break;
+            }
+        }
+    }
+}
+
+fn upsert_agent_heartbeat(
+    conn: &Connection,
+    agent_id: &str,
+    version: &str,
+    spool_depth: u64,
+    events_count: usize,
+    site_counts: &[(String, usize)],
+    seen_at: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO agents (agent_id, last_seen_ts, version, spool_depth, events_total)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(agent_id) DO UPDATE SET
+             last_seen_ts = excluded.last_seen_ts,
+             version = excluded.version,
+             spool_depth = excluded.spool_depth,
+             events_total = agents.events_total + excluded.events_total",
+        params![
+            agent_id,
+            seen_at,
+            version,
+            spool_depth as i64,
+            events_count as i64
+        ],
+    )?;
+    if !site_counts.is_empty() {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO agent_sites (agent_id, site_id, last_seen_ts, events_total)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(agent_id, site_id) DO UPDATE SET
+                 last_seen_ts = excluded.last_seen_ts,
+                 events_total = agent_sites.events_total + excluded.events_total",
+        )?;
+        for (site_id, cnt) in site_counts {
+            stmt.execute(params![agent_id, site_id, seen_at, *cnt as i64])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn prune_old_raw_events(conn: &Connection, retention_days: u32) -> rusqlite::Result<usize> {
+    let now = Utc::now().timestamp();
+    // Always purge persisted daily salts older than yesterday from kv_settings,
+    // even when raw_events retention is disabled (`retention_days == 0`).
+    let min_salt_day = crate::hash::prev_utc_day(utc_day(now));
+    if let Ok(mut stmt) = conn.prepare("SELECT key FROM kv_settings WHERE key LIKE 'salt:%'")
+        && let Ok(keys) = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+    {
+        for k in keys {
+            let is_old = k
+                .rsplit_once(':')
+                .and_then(|(_, d)| d.parse::<i32>().ok())
+                .is_none_or(|d| d < min_salt_day);
+            if is_old {
+                let _ = conn.execute("DELETE FROM kv_settings WHERE key = ?1", [&k]);
+            }
+        }
+    }
+    if retention_days == 0 {
+        return Ok(0);
+    }
+    let cutoff = now - (retention_days as i64) * 86_400;
+    let deleted = conn.execute("DELETE FROM raw_events WHERE ts < ?1", [cutoff])?;
+    let _ = conn.execute("DELETE FROM sessions WHERE last_ts < ?1", [cutoff])?;
+    // Keep at least 730 days (or 2x retention_days) of `daily_visitors` so even the max 365d
+    // dashboard view and its previous-365d comparison remain accurate while bounding growth.
+    let visitor_days = (retention_days as i64).saturating_mul(2).max(730);
+    let visitor_cutoff_day = utc_day(now - visitor_days * 86_400);
+    let _ = conn.execute(
+        "DELETE FROM daily_visitors WHERE day < ?1",
+        [visitor_cutoff_day],
+    )?;
+    Ok(deleted)
+}
+
+fn flush_batch(conn: &mut Connection, buf: &mut Vec<IngestEvent>, max_retry_buf: usize) {
+    if buf.is_empty() {
+        return;
+    }
+    match write_events_tx(conn, buf) {
+        Ok(()) => buf.clear(),
+        Err(e) => {
+            tracing::error!(error = %e, count = buf.len(), "failed to flush batch to SQLite; retaining for retry");
+            if buf.len() > max_retry_buf {
+                let drop_count = buf.len() - max_retry_buf;
+                buf.drain(0..drop_count);
+            }
+        }
+    }
+}
+
+fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut raw_stmt = tx.prepare_cached(
+            "INSERT INTO raw_events (
+                site_id, ts, visitor_hash, path, status, bytes,
+                referrer_host, traffic_kind, bot_name, ai_referral,
+                country, region, city, browser, os, device,
+                utm_source, utm_medium, utm_campaign, viewport, source, event_name
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+        )?;
+
+        let mut visitor_stmt = tx.prepare_cached(
+            "INSERT INTO daily_visitors (site_id, day, visitor_hash, js_verified)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(site_id, day, visitor_hash) DO UPDATE SET
+                 js_verified = MAX(daily_visitors.js_verified, excluded.js_verified)",
+        )?;
+
+        let mut hourly_stmt = tx.prepare_cached(
+            "INSERT INTO stats_hourly (
+                site_id, hour_ts, path, pageviews, hybrid_views, js_only_views, server_only_views
+             ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
+             ON CONFLICT(site_id, hour_ts, path) DO UPDATE SET
+                 pageviews = stats_hourly.pageviews + 1,
+                 hybrid_views = stats_hourly.hybrid_views + excluded.hybrid_views,
+                 js_only_views = stats_hourly.js_only_views + excluded.js_only_views,
+                 server_only_views = stats_hourly.server_only_views + excluded.server_only_views",
+        )?;
+
+        let mut ref_stmt = tx.prepare_cached(
+            "INSERT INTO stats_referrers_hourly (site_id, hour_ts, referrer_host, ai_referral, hits)
+             VALUES (?1, ?2, ?3, ?4, 1)
+             ON CONFLICT(site_id, hour_ts, referrer_host, ai_referral) DO UPDATE SET
+                 hits = stats_referrers_hourly.hits + 1",
+        )?;
+
+        let mut ai_crawler_stmt = tx.prepare_cached(
+            "INSERT INTO stats_ai_crawlers_hourly (
+                site_id, hour_ts, bot_name, status_class, hits, bytes, verified_hits, spoofed_hits
+             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+             ON CONFLICT(site_id, hour_ts, bot_name, status_class) DO UPDATE SET
+                 hits = stats_ai_crawlers_hourly.hits + 1,
+                 bytes = stats_ai_crawlers_hourly.bytes + excluded.bytes,
+                 verified_hits = stats_ai_crawlers_hourly.verified_hits + excluded.verified_hits,
+                 spoofed_hits = stats_ai_crawlers_hourly.spoofed_hits + excluded.spoofed_hits",
+        )?;
+
+        let mut custom_event_stmt = tx.prepare_cached(
+            "INSERT INTO stats_events_hourly (site_id, hour_ts, event_name, hits)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(site_id, hour_ts, event_name) DO UPDATE SET
+                 hits = stats_events_hourly.hits + 1",
+        )?;
+
+        let mut bot_stmt = tx.prepare_cached(
+            "INSERT INTO stats_bots_hourly (site_id, hour_ts, bot_name, hits)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(site_id, hour_ts, bot_name) DO UPDATE SET
+                 hits = stats_bots_hourly.hits + 1",
+        )?;
+
+        let mut geo_stmt = tx.prepare_cached(
+            "INSERT INTO stats_geo_hourly (site_id, hour_ts, country, hits)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(site_id, hour_ts, country) DO UPDATE SET
+                 hits = stats_geo_hourly.hits + 1",
+        )?;
+
+        let mut geo_loc_stmt = tx.prepare_cached(
+            "INSERT INTO stats_geo_locations_hourly (site_id, hour_ts, country, region, city, hits)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)
+             ON CONFLICT(site_id, hour_ts, country, region, city) DO UPDATE SET
+                 hits = stats_geo_locations_hourly.hits + 1",
+        )?;
+
+        let mut client_stmt = tx.prepare_cached(
+            "INSERT INTO stats_clients_hourly (site_id, hour_ts, browser, os, device, hits)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)
+             ON CONFLICT(site_id, hour_ts, browser, os, device) DO UPDATE SET
+                 hits = stats_clients_hourly.hits + 1",
+        )?;
+
+        let mut campaign_stmt = tx.prepare_cached(
+            "INSERT INTO stats_campaigns_hourly (site_id, hour_ts, utm_source, utm_medium, utm_campaign, hits)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)
+             ON CONFLICT(site_id, hour_ts, utm_source, utm_medium, utm_campaign) DO UPDATE SET
+                 hits = stats_campaigns_hourly.hits + 1",
+        )?;
+
+        let mut session_lookup_stmt = tx.prepare_cached(
+            "SELECT id, started_ts, last_ts FROM sessions
+             WHERE site_id = ?1 AND visitor_hash = ?2
+               AND ?3 >= started_ts - 1800 AND ?3 <= last_ts + 1800
+             ORDER BY ABS(last_ts - ?3) ASC
+             LIMIT 1",
+        )?;
+
+        let mut session_insert_stmt = tx.prepare_cached(
+            "INSERT INTO sessions (
+                site_id, visitor_hash, started_ts, last_ts, entry_path, exit_path, pageviews,
+                referrer_host, ai_referral, utm_source, utm_medium, utm_campaign,
+                country, region, city, browser, os, device
+             ) VALUES (?1, ?2, ?3, ?3, ?4, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        )?;
+
+        let mut session_update_stmt = tx.prepare_cached(
+            "UPDATE sessions
+             SET started_ts = MIN(started_ts, ?2),
+                 last_ts = MAX(last_ts, ?2),
+                 entry_path = CASE WHEN ?2 < started_ts THEN ?3 ELSE entry_path END,
+                 exit_path = CASE WHEN ?2 >= last_ts THEN ?3 ELSE exit_path END,
+                 pageviews = pageviews + 1,
+                 country = COALESCE(country, ?4),
+                 region = COALESCE(region, ?5),
+                 city = COALESCE(city, ?6),
+                 browser = COALESCE(browser, ?7),
+                 os = COALESCE(os, ?8),
+                 device = COALESCE(device, ?9)
+             WHERE id = ?1",
+        )?;
+
+        for ev in events {
+            let hour_ts = ev.ts - ev.ts.rem_euclid(3600);
+            let day = utc_day(ev.ts);
+
+            raw_stmt.execute(params![
+                ev.site_id,
+                ev.ts,
+                ev.visitor_hash.as_slice(),
+                ev.path,
+                ev.status as i64,
+                ev.bytes as i64,
+                ev.referrer_host,
+                ev.traffic_kind.as_str(),
+                ev.bot_name,
+                ev.ai_referral,
+                ev.country,
+                ev.region,
+                ev.city,
+                ev.browser,
+                ev.os,
+                ev.device,
+                ev.utm_source,
+                ev.utm_medium,
+                ev.utm_campaign,
+                ev.viewport,
+                ev.source.as_str(),
+                ev.event_name,
+            ])?;
+
+            match ev.traffic_kind {
+                TrafficKind::Human if ev.status >= 500 => {
+                    // Human 5xx errors are persisted in `raw_events` so 5xx spike alerting
+                    // and Overview health checks can see them, without inflating pageviews,
+                    // visitors, or sessions.
+                }
+                TrafficKind::Human => {
+                    let js_verified =
+                        matches!(ev.source, EventSource::Js | EventSource::Hybrid) as i64;
+                    visitor_stmt.execute(params![
+                        ev.site_id,
+                        day,
+                        ev.visitor_hash.as_slice(),
+                        js_verified,
+                    ])?;
+
+                    if let Some(ref event_name) = ev.event_name {
+                        custom_event_stmt.execute(params![ev.site_id, hour_ts, event_name])?;
+                    } else {
+                        let hybrid = (ev.source == EventSource::Hybrid) as i64;
+                        let js_only = (ev.source == EventSource::Js) as i64;
+                        let server_only =
+                            matches!(ev.source, EventSource::Server | EventSource::Pixel) as i64;
+                        hourly_stmt.execute(params![
+                            ev.site_id,
+                            hour_ts,
+                            ev.path,
+                            hybrid,
+                            js_only,
+                            server_only,
+                        ])?;
+
+                        // Materialize 30-minute inactivity session for visit-level attribution
+                        // (matched by event-time interval so delayed spooled batches attach cleanly).
+                        let existing_session: Option<(i64, i64, i64)> = session_lookup_stmt
+                            .query_row(
+                                params![ev.site_id, ev.visitor_hash.as_slice(), ev.ts],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .optional()?;
+                        if let Some((sess_id, _, _)) = existing_session {
+                            session_update_stmt.execute(params![
+                                sess_id, ev.ts, ev.path, ev.country, ev.region, ev.city,
+                                ev.browser, ev.os, ev.device,
+                            ])?;
+                        } else {
+                            session_insert_stmt.execute(params![
+                                ev.site_id,
+                                ev.visitor_hash.as_slice(),
+                                ev.ts,
+                                ev.path,
+                                ev.referrer_host,
+                                ev.ai_referral,
+                                ev.utm_source,
+                                ev.utm_medium,
+                                ev.utm_campaign,
+                                ev.country,
+                                ev.region,
+                                ev.city,
+                                ev.browser,
+                                ev.os,
+                                ev.device,
+                            ])?;
+                        }
+
+                        if let Some(ref host) = ev.referrer_host {
+                            ref_stmt.execute(params![
+                                ev.site_id,
+                                hour_ts,
+                                host,
+                                ev.ai_referral.as_deref().unwrap_or(""),
+                            ])?;
+                        } else if let Some(ref ai_ref) = ev.ai_referral {
+                            ref_stmt.execute(params![ev.site_id, hour_ts, "(direct)", ai_ref])?;
+                        }
+
+                        if let Some(ref country) = ev.country {
+                            geo_stmt.execute(params![ev.site_id, hour_ts, country])?;
+                            geo_loc_stmt.execute(params![
+                                ev.site_id,
+                                hour_ts,
+                                country,
+                                ev.region.as_deref().unwrap_or(""),
+                                ev.city.as_deref().unwrap_or(""),
+                            ])?;
+                        }
+
+                        if ev.browser.is_some() || ev.os.is_some() || ev.device.is_some() {
+                            client_stmt.execute(params![
+                                ev.site_id,
+                                hour_ts,
+                                ev.browser.as_deref().unwrap_or(""),
+                                ev.os.as_deref().unwrap_or(""),
+                                ev.device.as_deref().unwrap_or(""),
+                            ])?;
+                        }
+
+                        if ev.utm_source.is_some()
+                            || ev.utm_medium.is_some()
+                            || ev.utm_campaign.is_some()
+                        {
+                            campaign_stmt.execute(params![
+                                ev.site_id,
+                                hour_ts,
+                                ev.utm_source.as_deref().unwrap_or(""),
+                                ev.utm_medium.as_deref().unwrap_or(""),
+                                ev.utm_campaign.as_deref().unwrap_or(""),
+                            ])?;
+                        }
+                    }
+                }
+                TrafficKind::AiCrawler => {
+                    let status_class = ((ev.status / 100) * 100) as i64;
+                    let verified = (ev.bot_verified == Some(true)) as i64;
+                    let spoofed = (ev.bot_verified == Some(false)) as i64;
+                    ai_crawler_stmt.execute(params![
+                        ev.site_id,
+                        hour_ts,
+                        ev.bot_name.as_deref().unwrap_or("UnknownAI"),
+                        status_class,
+                        ev.bytes as i64,
+                        verified,
+                        spoofed,
+                    ])?;
+                }
+                TrafficKind::Bot => {
+                    bot_stmt.execute(params![
+                        ev.site_id,
+                        hour_ts,
+                        ev.bot_name.as_deref().unwrap_or("UnknownBot"),
+                    ])?;
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}

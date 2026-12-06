@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/derecho-core",
+    "crates/derecho",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+authors = ["Kyle Arrington"]
+
+[workspace.dependencies]
+anyhow = "1"
+argon2 = "0.5"
+askama = "0.12"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+maxminddb = { version = "0.24", features = ["mmap"] }
+mime_guess = "2"
+r2d2 = "0.8"
+r2d2_sqlite = "0.25"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+zstd = "0.13"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"

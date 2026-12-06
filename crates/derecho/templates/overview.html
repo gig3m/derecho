@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>derecho: All sites</title>
+  <link rel="icon" href="/favicon.ico" sizes="32x32" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#141619" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="derecho" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a href="{{ self.url_self() }}" class="wordmark" aria-label="derecho home">derecho<span class="wordmark-slash">/</span></a>
+      <div class="site-select-wrap">
+        <select id="site-select" class="site-select" aria-label="Select site">
+          <option value="all" selected>All sites</option>
+          {% for s in sites %}
+          <option value="{{ s }}">{{ s }}</option>
+          {% endfor %}
+        </select>
+        <svg class="site-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9"></polyline>
+        </svg>
+      </div>
+      <a href="{{ self.url_self() }}" class="nav-link active">Overview</a>
+      <a href="/settings" class="nav-link">Settings</a>
+      {% if total_live > 0 %}
+      <span class="live-pill" title="Active human visitors across all sites in the last 5 minutes">
+        <span class="status-dot" aria-hidden="true"></span>{{ total_live }} online
+      </span>
+      {% endif %}
+    </div>
+    <div class="topbar-right">
+      <nav class="segmented" aria-label="Time range">
+        <a href="{{ self.url_hours(24) }}" class="{% if hours == 24 %}active{% endif %}">24h</a>
+        <a href="{{ self.url_hours(168) }}" class="{% if hours == 168 %}active{% endif %}">7d</a>
+        <a href="{{ self.url_hours(720) }}" class="{% if hours == 720 %}active{% endif %}">30d</a>
+        <a href="{{ self.url_hours(2160) }}" class="{% if hours == 2160 %}active{% endif %}">90d</a>
+      </nav>
+      <button id="theme-toggle" class="icon-btn" type="button" title="Toggle color theme" aria-label="Toggle color theme">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+      </button>
+      {% if has_auth %}
+      <a href="/logout" class="signout-link">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+          <polyline points="16 17 21 12 16 7"></polyline>
+          <line x1="21" y1="12" x2="9" y2="12"></line>
+        </svg>
+        <span>Sign out</span>
+      </a>
+      {% endif %}
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="stage stage-compact" aria-label="Fleet summary">
+      <div class="kpi-strip kpi-strip-flush">
+        <div class="kpi">
+          <div class="kpi-label">Pageviews {% if let Some(d) = pv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-val human">{{ total_pv }}</div>
+          <div class="kpi-sub">{{ sites_with_js }} of {{ total_sites }} sites with visits</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Visitors {% if let Some(d) = uv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-val">{{ total_uv }}</div>
+          <div class="kpi-sub">Browser-verified</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">AI referrals {% if let Some(d) = ai_ref_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-val ai">{{ total_ai_ref }}</div>
+          <div class="kpi-sub">From AI search</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">AI crawlers {% if let Some(d) = ai_crawl_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-val ai">{{ total_ai_crawl }}</div>
+          <div class="kpi-sub">LLM bots &amp; fetchers</div>
+        </div>
+        <div class="kpi" title="{{ total_unverified }} unverified browser-like requests, {{ total_automated }} automated requests">
+          <div class="kpi-label">Log requests {% if let Some(d) = req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-val">{{ total_requests }}</div>
+          <div class="kpi-sub">{{ total_unverified }} unverified · {{ total_automated }} automated</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="overview-section" aria-label="Properties">
+      <div class="section-head overview-head">
+        <div class="section-title-group">
+          <span class="section-num">01</span>
+          <h2>Properties</h2>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch human"></span>Verified views</span>
+          <span class="legend-item"><span class="swatch req"></span>Log requests</span>
+          <span class="legend-item"><span class="swatch ai"></span>AI crawlers</span>
+        </div>
+      </div>
+      {% if cards.is_empty() %}
+      <section class="block">
+        <p class="empty">No sites configured yet.</p>
+      </section>
+      {% else %}
+      <div class="site-grid">
+        {% for card in cards %}
+        <a class="site-card site-card-{{ card.health_level }}" href="{{ self.url_site(card.site_id) }}">
+          <div class="site-card-info">
+            <div class="site-card-top">
+              <div class="site-card-title">
+                <span class="site-name">{{ card.site_id }}</span>
+                {% if !card.primary_domain.is_empty() %}
+                <span class="site-domain mono">{{ card.primary_domain }}</span>
+                {% endif %}
+              </div>
+              <div class="site-card-badges">
+                {% if card.live_visitors > 0 %}
+                <span class="live-pill live-pill-sm" title="Active human visitors in the last 5 minutes">
+                  <span class="status-dot" aria-hidden="true"></span>{{ card.live_visitors }}
+                </span>
+                {% endif %}
+                {% if let Some(note) = card.health_note %}
+                <span class="health-chip health-{{ card.health_level }}">{{ note }}</span>
+                {% endif %}
+              </div>
+            </div>
+
+            <div class="site-card-metrics">
+              <div class="sc-metric">
+                {% if card.has_browser_data %}
+                <div class="sc-val human">{{ card.pageviews }}</div>
+                <div class="sc-label">Views {% if let Some(d) = card.pv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+                {% else %}
+                <div class="sc-val muted">&mdash;</div>
+                <div class="sc-label">Views</div>
+                {% endif %}
+              </div>
+              <div class="sc-metric">
+                {% if card.has_browser_data %}
+                <div class="sc-val">{{ card.unique_visitors }}</div>
+                {% else %}
+                <div class="sc-val muted">&mdash;</div>
+                {% endif %}
+                <div class="sc-label">Visitors</div>
+              </div>
+              <div class="sc-metric" title="{{ card.ai_referrals }} AI referrals, {{ card.ai_crawlers }} AI crawler hits">
+                <div class="sc-val ai">{{ card.ai_total }}</div>
+                <div class="sc-label">AI</div>
+              </div>
+              <div class="sc-metric" title="{{ card.unverified_requests }} unverified, {{ card.automated_requests }} automated">
+                <div class="sc-val muted">{{ card.server_requests }}</div>
+                <div class="sc-label">Requests {% if !card.has_browser_data %}{% if let Some(d) = card.req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}{% endif %}</div>
+              </div>
+            </div>
+
+            <div class="site-card-foot">
+              <span class="cap-badge {{ card.capture_badge_class }}" title="{{ card.capture_tooltip }}">{{ card.capture_badge_label }}</span>
+              <span class="agent-meta">
+                <span class="health-dot dot-{{ card.agent_state }}" aria-hidden="true"></span>{{ card.agent_summary }}{% if let Some(ts) = card.agent_last_seen %} · <span data-ts="{{ ts }}">{{ ts }}</span>{% endif %}
+              </span>
+            </div>
+          </div>
+
+          <div class="site-card-spark">
+            <canvas class="sparkline" data-mode="{% if card.has_browser_data %}visits{% else %}requests{% endif %}" data-series="{{ card.timeseries_json }}" aria-hidden="true"></canvas>
+          </div>
+        </a>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </section>
+
+    <section class="block health-panel" aria-label="Fleet health">
+      <div class="block-head">
+        <div class="health-title-group">
+          <span class="section-num">02</span>
+          <h2>Fleet health</h2>
+          <span class="health-pill health-{{ overall_status_class }}">
+            <span class="health-dot dot-{{ overall_status_class }}" aria-hidden="true"></span>{{ overall_status_label }}
+          </span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px">
+          <button id="probe-btn" class="btn btn-cobalt" type="button" title="Check all site domains for d.js right now (runs automatically once/day)">Check d.js</button>
+          <span class="muted mono" style="font-size: var(--text-sm)">hub v{{ hub_version }}</span>
+        </div>
+      </div>
+
+      <div class="grid-2 health-grid">
+        <div>
+          <h3 class="subhead">Agents</h3>
+          {% if agents.is_empty() %}
+          <p class="empty">No remote agents have reported yet.</p>
+          {% else %}
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Agent</th>
+                  <th>Sites</th>
+                  <th>Version</th>
+                  <th class="num">Spool</th>
+                  <th class="num">Last seen</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for a in agents %}
+                <tr>
+                  <td class="mono">
+                    <span class="health-dot dot-{{ a.status_class }}" title="{{ a.status }}" aria-hidden="true"></span>{{ a.agent_id }}
+                  </td>
+                  <td class="muted mono">{{ a.sites_csv }}</td>
+                  <td class="mono {% if a.version_mismatch %}status-warn{% else %}muted{% endif %}">{{ a.version }}</td>
+                  <td class="num {% if a.spool_depth > 0 %}status-warn{% else %}muted{% endif %}">{{ a.spool_depth }}</td>
+                  <td class="num {% if a.status_class == "err" %}status-err{% else if a.status_class == "warn" %}status-warn{% else %}muted{% endif %}">
+                    {% if a.last_seen_ts > 0 %}<span data-ts="{{ a.last_seen_ts }}">{{ a.last_seen_ts }}</span>{% else %}never{% endif %}
+                  </td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          {% endif %}
+        </div>
+
+        <div>
+          <h3 class="subhead">Diagnostics</h3>
+          <ul class="diag-list">
+            {% for chk in checks %}
+            <li class="diag-item diag-{{ chk.level }}">
+              <span class="health-dot dot-{{ chk.level }}" aria-hidden="true"></span>
+              <div class="diag-body">
+                <div class="diag-label">{{ chk.label }}</div>
+                <div class="diag-detail">{{ chk.detail }}</div>
+              </div>
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    derecho/ v{{ hub_version }} · <a href="/settings">Settings &amp; snippets</a>
+  </footer>
+
+  <script src="/assets/chart.js"></script>
+</body>
+</html>

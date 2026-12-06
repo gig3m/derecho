@@ -1,0 +1,79 @@
+# derecho v0.4 configuration reference (standalone, server, or agent)
+mode = "standalone" # "standalone" | "server" | "agent"
+
+[server]
+bind = "127.0.0.1:8090"
+db_path = "/var/lib/derecho/derecho.db"
+retention_days = 90
+flush_interval_ms = 1000
+flush_batch_size = 500
+dedup_window_secs = 10
+
+# Admin bearer token for REST API, POST /mcp, and programmatic dashboard access.
+# Leave both admin_token and admin_password_hash empty ONLY for loopback-only local development.
+admin_token = "drcho_adm_replace_me"
+
+# Optional Argon2id password hash for human dashboard login (`derecho hash-password`).
+# admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
+
+# Allowed bearer tokens for incoming `derecho agent` batch pushes and salt/bot-IP syncs.
+agent_tokens = ["drcho_agt_replace_me"]
+
+# Optional trusted reverse-proxy CIDRs (loopback & Unix sockets are always trusted).
+# trusted_proxies = ["10.0.0.0/8", "172.16.0.0/12"]
+
+# Offline DB-IP City Lite + ASN Lite databases (memory-mapped).
+# When `auto_update_geoip = true` (default), derecho checks monthly and hot-reloads with zero restart.
+geoip_db_path = "/var/lib/derecho/dbip-city-lite.mmdb"
+# asn_db_path = "/var/lib/derecho/dbip-asn-lite.mmdb" # auto-detected as sibling if omitted
+auto_update_geoip = true
+
+# Optional async webhooks (Discord webhook URLs auto-format as rich embeds; others get JSON + optional HMAC-SHA256).
+# [[server.webhooks]]
+# url = "https://discord.com/api/webhooks/123456789/replace_me"
+# events = ["*"] # or subset: ["goal_hit", "agent_offline", "agent_recovered", "5xx_spike"]
+# sites = []     # empty = all sites
+#
+# [[server.webhooks]]
+# url = "https://hooks.example.com/derecho"
+# secret = "whsec_replace_me" # sends X-Derecho-Signature: sha256=<hex>
+# events = ["goal_hit", "5xx_spike"]
+# sites = ["default"]
+
+[[sites]]
+id = "default"
+domains = ["example.com", "www.example.com"]
+ignore_paths = ["/healthz", "/metrics", "/robots.txt", "/favicon.ico", "/_d.js", "/_d"]
+
+  # Optional conversion goals (match either a custom JS event or a path prefix)
+  [[sites.goals]]
+  name = "Signup"
+  event = "signup"
+
+  [[sites.goals]]
+  name = "Pricing visit"
+  path = "/pricing"
+
+[agent]
+agent_id = "web-01"
+hub_url = "https://analytics.example.com"
+token = "drcho_agt_replace_me"
+spool_path = "/var/lib/derecho/spool.db"
+spool_max_mb = 50
+flush_interval_ms = 2000
+batch_size = 500
+
+# Local GeoIP + ASN enrichment on edge agents (raw visitor IPs never leave the web server).
+geoip_db_path = "/var/lib/derecho/dbip-city-lite.mmdb"
+auto_update_geoip = true
+
+# Optional first-party local JS collector (Vector #4).
+# Proxy /_d.js and /_d from Nginx or Caddy to this loopback/Unix address (`derecho snippet nginx-proxy`).
+# listen = "127.0.0.1:8091" # or "unix:/run/derecho/agent.sock"
+# trusted_proxies = ["127.0.0.1/32"]
+
+# Local access-log sources (used in `agent` and `standalone` modes).
+[[agent.sources]]
+format = "nginx_combined" # "nginx_combined" | "nginx_json" | "caddy_json"
+path = "/var/log/nginx/access.log"
+default_site_id = "default"

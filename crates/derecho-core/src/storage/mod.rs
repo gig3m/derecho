@@ -1,0 +1,330 @@
+pub mod migrations;
+pub mod query;
+pub mod writer;
+
+use crate::storage::query::SiteReport;
+use crate::storage::writer::{WriterConfig, WriterHandle};
+use r2d2::Pool;
+use r2d2_sqlite::SqliteConnectionManager;
+use rusqlite::OpenFlags;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("connection pool error: {0}")]
+    Pool(#[from] r2d2::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid backup destination: {0}")]
+    InvalidBackup(String),
+}
+
+pub struct SqliteStore {
+    db_path: PathBuf,
+    writer: WriterHandle,
+    read_pool: Pool<SqliteConnectionManager>,
+}
+
+impl SqliteStore {
+    pub fn open(cfg: WriterConfig) -> Result<Self, StorageError> {
+        let db_path = cfg.db_path.clone();
+        let writer = WriterHandle::spawn(cfg)?;
+
+        let manager = SqliteConnectionManager::file(&db_path)
+            .with_flags(OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .with_init(|conn| {
+                conn.execute_batch(
+                    "PRAGMA query_only = ON;
+                     PRAGMA busy_timeout = 5000;
+                     PRAGMA mmap_size = 67108864;",
+                )
+            });
+
+        let read_pool = Pool::builder().max_size(4).build(manager)?;
+        Ok(Self {
+            db_path,
+            writer,
+            read_pool,
+        })
+    }
+
+    /// Open a short-lived WAL read-write connection for low-frequency catalog mutations
+    /// (`db_sites`, `db_goals`, `db_webhooks`).
+    pub fn open_write_conn(&self) -> Result<rusqlite::Connection, StorageError> {
+        let conn = rusqlite::Connection::open(&self.db_path)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;")?;
+        Ok(conn)
+    }
+
+    pub fn writer(&self) -> &WriterHandle {
+        &self.writer
+    }
+
+    pub fn read_conn(
+        &self,
+    ) -> Result<r2d2::PooledConnection<SqliteConnectionManager>, StorageError> {
+        Ok(self.read_pool.get()?)
+    }
+
+    pub fn get_kv_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare("SELECT value FROM kv_settings WHERE key = ?1")?;
+        let mut rows = stmt.query([key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_kv_setting(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        let conn = self.open_write_conn()?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_ts) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_ts = excluded.updated_ts",
+            rusqlite::params![key, value, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_kv_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, StorageError> {
+        let conn = self.read_conn()?;
+        let pattern = format!("{prefix}%");
+        let mut stmt = conn.prepare("SELECT key, value FROM kv_settings WHERE key LIKE ?1")?;
+        let rows = stmt
+            .query_map([pattern], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_kv_setting(&self, key: &str) -> Result<(), StorageError> {
+        let conn = self.open_write_conn()?;
+        conn.execute("DELETE FROM kv_settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    pub fn query_report(
+        &self,
+        site_id: &str,
+        from_ts: i64,
+        to_ts: i64,
+        limit: usize,
+    ) -> Result<SiteReport, StorageError> {
+        let conn = self.read_conn()?;
+        Ok(query::query_site_report(
+            &conn, site_id, from_ts, to_ts, limit,
+        )?)
+    }
+
+    /// Open a standalone read-only connection to an existing DB file (used by `derecho query`).
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<rusqlite::Connection, StorageError> {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+        Ok(conn)
+    }
+
+    /// Take a consistent online snapshot of a live WAL SQLite database using `sqlite3_backup_*`.
+    /// Stages into a sibling temporary file and atomically renames into `dst_path`.
+    /// Rejects same-file targets and existing destinations unless `overwrite` is `true`.
+    pub fn backup_online(
+        src_path: impl AsRef<Path>,
+        dst_path: impl AsRef<Path>,
+        overwrite: bool,
+    ) -> Result<(), StorageError> {
+        let src_path = src_path.as_ref();
+        let dst_path = dst_path.as_ref();
+
+        if dst_path.exists() && !overwrite {
+            return Err(StorageError::InvalidBackup(format!(
+                "{} already exists (pass --force to overwrite)",
+                dst_path.display()
+            )));
+        }
+
+        let src_canon = std::fs::canonicalize(src_path)?;
+        if dst_path.exists()
+            && let Ok(dst_canon) = std::fs::canonicalize(dst_path)
+            && dst_canon == src_canon
+        {
+            return Err(StorageError::InvalidBackup(
+                "backup destination cannot be the live source database".to_string(),
+            ));
+        }
+
+        let parent = dst_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            dst_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("derecho-backup"),
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let tmp_path = parent.join(tmp_name);
+
+        let res = (|| -> Result<(), StorageError> {
+            let src = Self::open_readonly(&src_canon)?;
+            let mut dst = rusqlite::Connection::open(&tmp_path)?;
+            let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
+            backup.run_to_completion(100, std::time::Duration::from_millis(10), None)?;
+            drop(backup);
+            drop(dst);
+            drop(src);
+            std::fs::rename(&tmp_path, dst_path)?;
+            Ok(())
+        })();
+
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{EventSource, IngestEvent, TrafficKind};
+    use tempfile::tempdir;
+
+    #[test]
+    fn writer_dedups_and_queries_exact_uniques_and_ai_crawlers() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+
+        let store = SqliteStore::open(WriterConfig {
+            db_path,
+            flush_interval_ms: 50,
+            flush_batch_size: 100,
+            dedup_window_secs: 10,
+            retention_days: 90,
+        })
+        .unwrap();
+
+        let ts = 1_733_300_000;
+        let visitor = [1u8; 16];
+
+        // Server hit + matching JS beacon should merge into 1 hybrid pageview.
+        let srv_hit = IngestEvent {
+            site_id: "default".into(),
+            ts,
+            visitor_hash: visitor,
+            path: "/".into(),
+            status: 200,
+            bytes: 3000,
+            referrer_host: Some("chatgpt.com".into()),
+            traffic_kind: TrafficKind::Human,
+            bot_name: None,
+            bot_verified: None,
+            ai_referral: Some("ChatGPT".into()),
+            country: Some("US".into()),
+            region: Some("TX".into()),
+            city: Some("Tyler".into()),
+            browser: Some("Chrome".into()),
+            os: Some("macOS".into()),
+            device: Some("desktop".into()),
+            utm_source: None,
+            utm_medium: None,
+            utm_campaign: None,
+            asn: None,
+            viewport: None,
+            source: EventSource::Server,
+            event_name: None,
+        };
+        let js_hit = IngestEvent {
+            source: EventSource::Js,
+            bytes: 0,
+            viewport: Some("1920x1080".into()),
+            ..srv_hit.clone()
+        };
+        let crawler_hit = IngestEvent {
+            site_id: "default".into(),
+            ts,
+            visitor_hash: [2u8; 16],
+            path: "/docs".into(),
+            status: 200,
+            bytes: 8192,
+            referrer_host: None,
+            traffic_kind: TrafficKind::AiCrawler,
+            bot_name: Some("ClaudeBot".into()),
+            bot_verified: Some(true),
+            ai_referral: None,
+            country: None,
+            region: None,
+            city: None,
+            browser: None,
+            os: None,
+            device: None,
+            utm_source: None,
+            utm_medium: None,
+            utm_campaign: None,
+            asn: None,
+            viewport: None,
+            source: EventSource::Server,
+            event_name: None,
+        };
+
+        assert!(
+            store
+                .writer()
+                .try_send_events(vec![srv_hit, js_hit, crawler_hit])
+        );
+        store.writer().flush_blocking();
+
+        let report = store
+            .query_report("default", ts - 3600, ts + 3600, 10)
+            .unwrap();
+        assert_eq!(report.overview.pageviews, 1);
+        assert_eq!(report.overview.hybrid_views, 1);
+        assert_eq!(report.overview.unique_visitors, 1);
+        assert_eq!(report.overview.ai_referral_views, 1);
+        assert_eq!(report.overview.ai_crawler_hits, 1);
+        assert_eq!(report.ai_crawlers.len(), 1);
+        assert_eq!(report.ai_crawlers[0].bot_name, "ClaudeBot");
+        assert_eq!(report.ai_crawlers[0].bytes, 8192);
+
+        // Verify recent events + fleet summary + online WAL backup.
+        let conn = store.read_conn().unwrap();
+        let recent = query::query_recent_events(&conn, "default", 10).unwrap();
+        assert_eq!(recent.len(), 2);
+
+        let fleet =
+            query::query_fleet_summary(&conn, &["default".into()], ts - 3600, ts + 3600).unwrap();
+        assert_eq!(fleet.len(), 1);
+        assert_eq!(fleet[0].pageviews, 1);
+
+        let backup_path = dir.path().join("backup.db");
+        SqliteStore::backup_online(dir.path().join("test.db"), &backup_path, false).unwrap();
+        // Existing destination without overwrite must be refused.
+        assert!(
+            SqliteStore::backup_online(dir.path().join("test.db"), &backup_path, false).is_err()
+        );
+        // Backing up onto the live source DB must be refused even with overwrite=true.
+        assert!(
+            SqliteStore::backup_online(
+                dir.path().join("test.db"),
+                dir.path().join("test.db"),
+                true
+            )
+            .is_err()
+        );
+        let bconn = SqliteStore::open_readonly(&backup_path).unwrap();
+        let breport =
+            query::query_site_report(&bconn, "default", ts - 3600, ts + 3600, 10).unwrap();
+        assert_eq!(breport.overview.pageviews, 1);
+        assert_eq!(breport.overview.ai_crawler_hits, 1);
+    }
+}

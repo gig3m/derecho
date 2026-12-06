@@ -1,0 +1,480 @@
+(() => {
+  // 1. Theme toggle persisted in localStorage
+  const root = document.documentElement;
+  const saved = localStorage.getItem("derecho_theme");
+  if (saved === "light" || saved === "dark") {
+    root.setAttribute("data-theme", saved);
+  }
+
+  const toggleBtn = document.getElementById("theme-toggle");
+  const isDark = () => {
+    const attr = root.getAttribute("data-theme");
+    if (attr === "dark") return true;
+    if (attr === "light") return false;
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  };
+
+  let renderMainChart = null;
+  if (toggleBtn) {
+    toggleBtn.addEventListener("click", () => {
+      const next = isDark() ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      localStorage.setItem("derecho_theme", next);
+      if (renderMainChart) renderMainChart(-1);
+      renderSparklines();
+    });
+  }
+
+  // 2. Site switcher
+  const siteSelect = document.getElementById("site-select");
+  if (siteSelect) {
+    siteSelect.addEventListener("change", () => {
+      const cur = new URL(window.location.href);
+      const next = new URL("/", window.location.origin);
+      const hours = cur.searchParams.get("hours");
+      if (siteSelect.value && siteSelect.value !== "all") {
+        next.searchParams.set("site", siteSelect.value);
+      }
+      if (hours) next.searchParams.set("hours", hours);
+      window.location.href = next.toString();
+    });
+  }
+
+  // 3. Format relative timestamps in recent activity table
+  function formatTimestamps(scope) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    scope.querySelectorAll("[data-ts]").forEach((el) => {
+      const ts = Number(el.dataset.ts || "0");
+      if (!ts) return;
+      const diff = Math.max(0, nowSec - ts);
+      if (diff < 60) el.textContent = `${diff}s ago`;
+      else if (diff < 3600) el.textContent = `${Math.floor(diff / 60)}m ago`;
+      else if (diff < 86400) el.textContent = `${Math.floor(diff / 3600)}h ago`;
+      else el.textContent = `${Math.floor(diff / 86400)}d ago`;
+    });
+  }
+  formatTimestamps(document);
+
+  // 3b. In-place tab & pagination swap for Recent activity (zero scroll jump)
+  const recentEl = document.getElementById("recent");
+  if (recentEl) {
+    recentEl.addEventListener("click", async (e) => {
+      const link = e.target.closest(".segmented a, .pager a");
+      if (!link || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      try {
+        const res = await fetch(link.href, { credentials: "same-origin" });
+        if (!res.ok) {
+          window.location.href = link.href;
+          return;
+        }
+        const doc = new DOMParser().parseFromString(await res.text(), "text/html");
+        const next = doc.getElementById("recent");
+        if (next) {
+          recentEl.innerHTML = next.innerHTML;
+          formatTimestamps(recentEl);
+          history.replaceState(null, "", link.href);
+        }
+      } catch (_) {
+        window.location.href = link.href;
+      }
+    });
+  }
+
+  // 3b. Format byte counts in AI crawlers table
+  document.querySelectorAll("[data-bytes]").forEach((el) => {
+    const b = Number(el.dataset.bytes || "0");
+    if (b >= 1024 * 1024) el.textContent = `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    else if (b >= 1024) el.textContent = `${(b / 1024).toFixed(1)} KB`;
+    else el.textContent = `${b} B`;
+  });
+
+  // 3b1. Cap breakdown tables to 8 visible rows with an inline Show all / Show top 8 toggle
+  const TABLE_COLLAPSE_LIMIT = 8;
+  document.querySelectorAll(".grid-2 .block .table-scroll").forEach((wrap) => {
+    const tbody = wrap.querySelector("tbody");
+    if (!tbody) return;
+    const rows = Array.from(tbody.querySelectorAll("tr"));
+    if (rows.length <= TABLE_COLLAPSE_LIMIT) return;
+    let expanded = false;
+    const apply = () => {
+      rows.forEach((tr, idx) => {
+        tr.classList.toggle("row-collapsed", !expanded && idx >= TABLE_COLLAPSE_LIMIT);
+      });
+      btn.textContent = expanded ? `Show top ${TABLE_COLLAPSE_LIMIT}` : `Show all (${rows.length})`;
+    };
+    const bar = document.createElement("div");
+    bar.className = "table-expand";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "expand-btn";
+    btn.addEventListener("click", () => {
+      expanded = !expanded;
+      apply();
+    });
+    bar.appendChild(btn);
+    wrap.insertAdjacentElement("afterend", bar);
+    apply();
+  });
+
+  // 3b2. Manual d.js probe trigger on Fleet Health & Settings
+  const probeBtn = document.getElementById("probe-btn");
+  if (probeBtn) {
+    probeBtn.addEventListener("click", async () => {
+      probeBtn.disabled = true;
+      probeBtn.textContent = "Checking...";
+      try {
+        await fetch("/api/v1/probe", { method: "POST", credentials: "same-origin" });
+        window.location.reload();
+      } catch (_) {
+        probeBtn.disabled = false;
+        probeBtn.textContent = "Check d.js";
+      }
+    });
+  }
+
+  // 3b3. Webhook test trigger on Settings
+  const whTestBtn = document.getElementById("webhook-test-btn");
+  const whTestStatus = document.getElementById("webhook-test-status");
+  if (whTestBtn) {
+    whTestBtn.addEventListener("click", async () => {
+      whTestBtn.disabled = true;
+      whTestBtn.textContent = "Sending...";
+      if (whTestStatus) whTestStatus.textContent = "";
+      try {
+        const res = await fetch("/api/v1/webhooks/test", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const results = Array.isArray(data) ? data : (data.results || []);
+        const delivered = results.filter((r) => r.ok).length;
+        const total = results.length;
+        if (whTestStatus) {
+          whTestStatus.textContent = `Delivered ${delivered}/${total}`;
+        }
+      } catch (err) {
+        if (whTestStatus) whTestStatus.textContent = `Failed: ${err.message}`;
+      } finally {
+        whTestBtn.disabled = false;
+        whTestBtn.textContent = "Send test";
+      }
+    });
+  }
+
+  // 3b4. Copy snippet buttons on Settings
+  document.querySelectorAll(".copy-btn").forEach((btn) => {
+    let resetTimer = null;
+    btn.addEventListener("click", async () => {
+      const text = btn.dataset.copy || "";
+      if (!text) return;
+      let copied = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        }
+      } catch (_) {}
+      if (!copied) {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          copied = document.execCommand("copy");
+          document.body.removeChild(ta);
+        } catch (_) {}
+      }
+      if (resetTimer) clearTimeout(resetTimer);
+      btn.textContent = copied ? "Copied" : "Copy failed";
+      resetTimer = setTimeout(() => {
+        btn.textContent = "Copy";
+      }, 1400);
+    });
+  });
+
+  // 3c. Cross-property mini sparklines
+  const getVar = (name) =>
+    getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+  function renderSparklines() {
+    const canvases = document.querySelectorAll("canvas.sparkline");
+    if (!canvases.length) return;
+    const dpr = window.devicePixelRatio || 1;
+    const humanColor = getVar("--human") || "#e04f00";
+    const humanFill = getVar("--human-fill") || "rgba(224, 79, 0, 0.12)";
+    const reqColor = getVar("--bot") || "#64748b";
+    const reqFill = "rgba(100, 116, 139, 0.14)";
+    const aiColor = getVar("--ai") || "#2563eb";
+    const borderColor = getVar("--border") || "#c7cbd3";
+
+    canvases.forEach((cv) => {
+      const pts = JSON.parse(cv.dataset.series || "[]");
+      const isReq = cv.dataset.mode === "requests";
+      const primaryColor = isReq ? reqColor : humanColor;
+      const primaryFill = isReq ? reqFill : humanFill;
+      const w = cv.clientWidth || 148;
+      const h = cv.clientHeight || 92;
+      cv.width = Math.round(w * dpr);
+      cv.height = Math.round(h * dpr);
+      const ctx = cv.getContext("2d");
+      ctx.scale(dpr, dpr);
+
+      const pad = { top: 8, right: 4, bottom: 8, left: 4 };
+      const cw = w - pad.left - pad.right;
+      const ch = h - pad.top - pad.bottom;
+
+      // Subtle baseline
+      ctx.strokeStyle = borderColor;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, pad.top + ch + 0.5);
+      ctx.lineTo(pad.left + cw, pad.top + ch + 0.5);
+      ctx.stroke();
+
+      if (!pts.length) return;
+      const maxVal = Math.max(
+        1,
+        ...pts.map((p) => Math.max(p.pageviews || 0, p.ai_crawler_hits || 0))
+      );
+
+      const xPos = (i) =>
+        pts.length === 1 ? pad.left + cw / 2 : pad.left + (cw * i) / (pts.length - 1);
+
+      const draw = (key, stroke, fill) => {
+        ctx.beginPath();
+        pts.forEach((pt, idx) => {
+          const x = xPos(idx);
+          const y = pad.top + ch - ((pt[key] || 0) / maxVal) * ch;
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 1.75;
+        ctx.lineJoin = "round";
+        ctx.stroke();
+
+        if (fill && pts.length > 1) {
+          ctx.lineTo(xPos(pts.length - 1), pad.top + ch);
+          ctx.lineTo(xPos(0), pad.top + ch);
+          ctx.closePath();
+          ctx.fillStyle = fill;
+          ctx.fill();
+        }
+        if (pts.length === 1) {
+          const x = xPos(0);
+          const y = pad.top + ch - ((pts[0][key] || 0) / maxVal) * ch;
+          ctx.beginPath();
+          ctx.arc(x, y, 3, 0, Math.PI * 2);
+          ctx.fillStyle = stroke;
+          ctx.fill();
+        }
+      };
+
+      draw("pageviews", primaryColor, primaryFill);
+      draw("ai_crawler_hits", aiColor, null);
+    });
+  }
+
+  renderSparklines();
+  window.addEventListener("resize", renderSparklines);
+
+  // 4. Interactive hourly traffic canvas chart
+  const canvas = document.getElementById("ts-chart");
+  const tooltip = document.getElementById("chart-tooltip");
+  if (!canvas) return;
+  const data = JSON.parse(canvas.dataset.series || "[]");
+  if (!data.length) return;
+
+  const axisFmt =
+    typeof Intl !== "undefined" && Intl.DateTimeFormat
+      ? new Intl.DateTimeFormat(undefined, {
+          month: "short",
+          day: "numeric",
+          hour: "numeric",
+          minute: "2-digit",
+        })
+      : null;
+  const tipFmt =
+    typeof Intl !== "undefined" && Intl.DateTimeFormat
+      ? new Intl.DateTimeFormat(undefined, {
+          month: "short",
+          day: "numeric",
+          hour: "numeric",
+          minute: "2-digit",
+          timeZoneName: "short",
+        })
+      : null;
+  const fmtAxis = (ts) => {
+    const d = new Date(ts * 1000);
+    return axisFmt ? axisFmt.format(d) : d.toISOString().slice(5, 16).replace("T", " ");
+  };
+  const fmtTooltip = (ts) => {
+    const d = new Date(ts * 1000);
+    return tipFmt ? tipFmt.format(d) : d.toISOString().slice(5, 16).replace("T", " ") + " UTC";
+  };
+
+  let geometry = { pad: { top: 14, right: 16, bottom: 26, left: 42 }, cw: 0, ch: 0, w: 0, h: 0 };
+
+  function xFor(idx) {
+    if (data.length === 1) return geometry.pad.left + geometry.cw / 2;
+    return geometry.pad.left + (geometry.cw * idx) / (data.length - 1);
+  }
+
+  function renderChart(hoverIdx) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || 800;
+    const h = canvas.clientHeight || 230;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+
+    const pad = { top: 14, right: 16, bottom: 26, left: 42 };
+    const cw = w - pad.left - pad.right;
+    const ch = h - pad.top - pad.bottom;
+    geometry = { pad, cw, ch, w, h };
+
+    const isReqMode = canvas.dataset.mode === "requests";
+    const gridColor = getVar("--border") || "#c7cbd3";
+    const mutedColor = getVar("--text-muted") || "#525763";
+    const primaryColor = isReqMode
+      ? getVar("--bot") || "#64748b"
+      : getVar("--human") || "#e04f00";
+    const primaryFill = isReqMode
+      ? "rgba(100, 116, 139, 0.14)"
+      : getVar("--human-fill") || "rgba(224, 79, 0, 0.12)";
+    const aiColor = getVar("--ai") || "#2563eb";
+    const surfaceColor = getVar("--surface") || "#f4f4f6";
+
+    const maxVal = Math.max(
+      1,
+      ...data.map((d) => Math.max(d.pageviews || 0, d.ai_crawler_hits || 0))
+    );
+
+    ctx.font = "12px Inter, system-ui, sans-serif";
+    ctx.fillStyle = mutedColor;
+    ctx.strokeStyle = gridColor;
+    ctx.lineWidth = 1;
+
+    for (let i = 0; i <= 3; i++) {
+      const y = Math.round(pad.top + (ch * i) / 3) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(w - pad.right, y);
+      ctx.stroke();
+      const val = Math.round(maxVal * (1 - i / 3));
+      ctx.fillText(String(val), 4, y + 4);
+    }
+
+    const drawSeries = (key, stroke, fill) => {
+      ctx.beginPath();
+      data.forEach((pt, idx) => {
+        const x = xFor(idx);
+        const y = pad.top + ch - ((pt[key] || 0) / maxVal) * ch;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = "round";
+      ctx.stroke();
+
+      if (fill && data.length > 1) {
+        ctx.lineTo(xFor(data.length - 1), pad.top + ch);
+        ctx.lineTo(xFor(0), pad.top + ch);
+        ctx.closePath();
+        ctx.fillStyle = fill;
+        ctx.fill();
+      }
+      if (data.length === 1) {
+        const x = xFor(0);
+        const y = pad.top + ch - ((data[0][key] || 0) / maxVal) * ch;
+        ctx.beginPath();
+        ctx.arc(x, y, 4, 0, Math.PI * 2);
+        ctx.fillStyle = stroke;
+        ctx.fill();
+      }
+    };
+
+    drawSeries("pageviews", primaryColor, primaryFill);
+    drawSeries("ai_crawler_hits", aiColor, null);
+
+    // Axis labels
+    ctx.fillStyle = mutedColor;
+    const first = fmtAxis(data[0].hour_ts);
+    ctx.fillText(first, pad.left, h - 6);
+    if (data.length > 1) {
+      const last = fmtAxis(data[data.length - 1].hour_ts);
+      const tw = ctx.measureText(last).width;
+      ctx.fillText(last, w - pad.right - tw, h - 6);
+    }
+
+    // Hover crosshair + markers
+    if (hoverIdx >= 0 && hoverIdx < data.length) {
+      const x = xFor(hoverIdx);
+      ctx.strokeStyle = mutedColor;
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x, pad.top);
+      ctx.lineTo(x, pad.top + ch);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (const [key, color] of [
+        ["pageviews", primaryColor],
+        ["ai_crawler_hits", aiColor],
+      ]) {
+        const y = pad.top + ch - ((data[hoverIdx][key] || 0) / maxVal) * ch;
+        ctx.beginPath();
+        ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = surfaceColor;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = color;
+        ctx.stroke();
+      }
+    }
+  }
+
+  renderMainChart = renderChart;
+  renderChart(-1);
+  window.addEventListener("resize", () => renderChart(-1));
+
+  if (tooltip) {
+    canvas.addEventListener("mousemove", (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const relX = e.clientX - rect.left;
+      const ratio =
+        data.length === 1
+          ? 0
+          : Math.max(0, Math.min(1, (relX - geometry.pad.left) / Math.max(1, geometry.cw)));
+      const idx = Math.round(ratio * (data.length - 1));
+      const pt = data[idx];
+      renderChart(idx);
+
+      const primaryLabel =
+        canvas.dataset.mode === "requests" ? "Log requests" : "Verified pageviews";
+      tooltip.innerHTML =
+        `<div class="tt-time">${fmtTooltip(pt.hour_ts)}</div>` +
+        `<div class="tt-row"><span>${primaryLabel}</span><strong>${pt.pageviews}</strong></div>` +
+        `<div class="tt-row"><span>AI crawlers</span><strong>${pt.ai_crawler_hits}</strong></div>` +
+        `<div class="tt-row"><span>Automated requests</span><strong>${pt.bot_hits}</strong></div>`;
+      tooltip.classList.add("visible");
+
+      const x = xFor(idx);
+      const ttW = tooltip.offsetWidth || 180;
+      const left = x + ttW + 20 > geometry.w ? Math.max(8, x - ttW - 14) : x + 14;
+      tooltip.style.left = `${left}px`;
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+      tooltip.classList.remove("visible");
+      renderChart(-1);
+    });
+  }
+})();
