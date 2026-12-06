@@ -18,6 +18,16 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Verify release tag matches Cargo.toml workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          CARGO_VER=$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{gsub(/["[:space:]]/, "", $3); print $3; exit}' Cargo.toml)
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [ "$CARGO_VER" != "$TAG_VER" ]; then
+            echo "error: git tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace.package.version (${CARGO_VER})" >&2
+            exit 1
+          fi
+          echo "Verified tag ${GITHUB_REF_NAME} matches Cargo.toml version ${CARGO_VER}"
 
   release:
     needs: check
@@ -129,3 +139,18 @@ jobs:
             --endpoint-url "$R2_ENDPOINT" \
             --content-type "text/x-shellscript; charset=utf-8" \
             --cache-control "public, max-age=300"
+      - name: Trigger version sync in gig3m/derecho.dev
+        env:
+          DISPATCH_TOKEN: ${{ secrets.DERECHO_DEV_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$DISPATCH_TOKEN" ]; then
+            echo "::warning::DERECHO_DEV_DISPATCH_TOKEN not set; skipping automatic derecho.dev docs sync"
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/gig3m/derecho.dev/dispatches" \
+            -d "{\"event_type\":\"derecho-release\",\"client_payload\":{\"version\":\"${GITHUB_REF_NAME}\"}}"
+          echo "Dispatched derecho-release (${GITHUB_REF_NAME}) to gig3m/derecho.dev"
