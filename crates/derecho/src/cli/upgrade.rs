@@ -429,4 +429,96 @@ mod tests {
     fn baked_in_minisign_public_key_parses() {
         assert!(PublicKey::from_base64(MINISIGN_PUBLIC_KEY).is_ok());
     }
+
+    #[tokio::test]
+    async fn upgrade_mock_server_blocks_downgrade_and_tampered_downloads() {
+        use axum::Router;
+        use axum::routing::get;
+
+        let artifact = platform_artifact().unwrap();
+        let fake_bin = b"not-a-real-binary-payload".to_vec();
+        let good_sha = format!("{}  {artifact}\n", hex::encode(Sha256::digest(&fake_bin)));
+        let bad_sig = "untrusted comment: fake\nRWT8dXA4/njl9tHs0BOVi3HDSI5IJFrBwfCBg0quA3GS5VR5T6JPi5h5\ntrusted comment: derecho v9.9.9 wrong\nAAAA\n";
+
+        let bin_for_route = fake_bin.clone();
+        let sha_for_route = good_sha.clone();
+        let app = Router::new()
+            .route(
+                "/manifest.json",
+                get(|| async {
+                    r#"{"latest":"v0.0.1","stable":"v0.0.1","updated":"2026-12-06T00:00:00Z"}"#
+                }),
+            )
+            .route(
+                &format!("/v9.9.9/{artifact}"),
+                get(move || {
+                    let b = bin_for_route.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                &format!("/v9.9.9/{artifact}.sha256"),
+                get(move || {
+                    let s = sha_for_route.clone();
+                    async move { s }
+                }),
+            )
+            .route(
+                &format!("/v9.9.9/{artifact}.minisig"),
+                get(move || async move { bad_sig }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Downgrade from 0.2.0 -> v0.0.1 is refused without --force.
+        let err = run_upgrade(UpgradeOptions {
+            version: None,
+            source: "r2".into(),
+            base_url: Some(base.clone()),
+            check: false,
+            force: false,
+            json: true,
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("refusing to downgrade"),
+            "unexpected err: {err}"
+        );
+
+        // 2. --check against older manifest succeeds without modifying anything.
+        run_upgrade(UpgradeOptions {
+            version: None,
+            source: "r2".into(),
+            base_url: Some(base.clone()),
+            check: true,
+            force: false,
+            json: true,
+        })
+        .await
+        .unwrap();
+
+        // 3. Valid SHA-256 but invalid/forged minisign signature is rejected before touching disk.
+        let err = run_upgrade(UpgradeOptions {
+            version: Some("v9.9.9".into()),
+            source: "r2".into(),
+            base_url: Some(base),
+            check: false,
+            force: false,
+            json: true,
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("minisign"),
+            "expected minisign failure, got: {err}"
+        );
+
+        srv.abort();
+    }
 }
