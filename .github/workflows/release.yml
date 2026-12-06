@@ -41,17 +41,91 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Install musl tools (Linux)
+      - name: Install build & signing tools (Linux)
         if: matrix.use_musl
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools minisign
+      - name: Install signing tools (macOS)
+        if: ${{ !matrix.use_musl }}
+        run: brew install minisign awscli
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} --bin derecho
-      - name: Package artifact
+      - name: Package & sign artifact
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
           cp target/${{ matrix.target }}/release/derecho ${{ matrix.artifact }}
           shasum -a 256 ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256
-      - uses: softprops/action-gh-release@v2
+          trap 'rm -f minisign.key' EXIT
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > minisign.key
+          minisign -S -s minisign.key -m ${{ matrix.artifact }} \
+            -t "derecho ${GITHUB_REF_NAME} ${{ matrix.artifact }}" \
+            -x ${{ matrix.artifact }}.minisig
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             ${{ matrix.artifact }}
             ${{ matrix.artifact }}.sha256
+            ${{ matrix.artifact }}.minisig
+      - name: Upload versioned artifacts to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          for f in "${{ matrix.artifact }}" "${{ matrix.artifact }}.sha256" "${{ matrix.artifact }}.minisig"; do
+            aws s3 cp "$f" "s3://${R2_BUCKET}/${TAG}/${f}" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+
+  publish-manifest:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish manifest.json and install.sh to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          UPDATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          # Guard against moving manifest.json backwards on an older tag's CI re-run.
+          if aws s3 cp "s3://${R2_BUCKET}/manifest.json" current-manifest.json --endpoint-url "$R2_ENDPOINT" 2>/dev/null; then
+            CUR_STABLE="$(jq -r '.stable // empty' current-manifest.json)"
+            if [ -n "$CUR_STABLE" ]; then
+              TOP="$(printf '%s\n%s\n' "$CUR_STABLE" "$TAG" | sort -V | tail -n 1)"
+              if [ "$TOP" != "$TAG" ]; then
+                echo "Skipping manifest update: current stable (${CUR_STABLE}) is newer than ${TAG}"
+                exit 0
+              fi
+            fi
+          fi
+
+          cat > manifest.json <<EOF
+          {
+            "latest": "${TAG}",
+            "stable": "${TAG}",
+            "updated": "${UPDATED}",
+            "public_key": "RWT8dXA4/njl9tHs0BOVi3HDSI5IJFrBwfCBg0quA3GS5VR5T6JPi5h5"
+          }
+          EOF
+          aws s3 cp manifest.json "s3://${R2_BUCKET}/manifest.json" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=60"
+          aws s3 cp scripts/install.sh "s3://${R2_BUCKET}/install.sh" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "text/x-shellscript; charset=utf-8" \
+            --cache-control "public, max-age=300"

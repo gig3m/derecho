@@ -1,6 +1,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use derecho::agent::{run_agent, run_standalone_tailers};
-use derecho::cli::{doctor::run_doctor, query::run_query, snippet::print_snippet};
+use derecho::cli::{
+    doctor::run_doctor,
+    query::run_query,
+    snippet::print_snippet,
+    upgrade::{UpgradeOptions, run_upgrade},
+};
 use derecho::server::{AppState, serve_listener};
 use derecho_core::config::{Config, Mode};
 use derecho_core::hash::{DailySaltStore, compute_visitor_hash, utc_day};
@@ -105,6 +110,27 @@ enum Commands {
         site: String,
         #[arg(long)]
         token: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download, verify (SHA-256 + minisign), and atomically replace the derecho binary
+    Upgrade {
+        /// Specific release tag to install (e.g. v0.2.0); defaults to latest stable
+        #[arg(long)]
+        version: Option<String>,
+        /// Download source: "r2" (https://dl.derecho.dev) or "github"
+        #[arg(long, default_value = "r2")]
+        source: String,
+        /// Override base download URL (defaults to https://dl.derecho.dev)
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Check for available updates without modifying the binary
+        #[arg(long)]
+        check: bool,
+        /// Re-install even if already on the target version
+        #[arg(long)]
+        force: bool,
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -249,6 +275,24 @@ async fn main() -> anyhow::Result<()> {
                     geo_path.display()
                 ),
             }
+        }
+        Commands::Upgrade {
+            version,
+            source,
+            base_url,
+            check,
+            force,
+            json,
+        } => {
+            run_upgrade(UpgradeOptions {
+                version,
+                source,
+                base_url,
+                check,
+                force,
+                json,
+            })
+            .await?;
         }
         Commands::TestHit {
             url,

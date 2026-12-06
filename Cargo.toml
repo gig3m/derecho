@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 authors = ["Kyle Arrington"]
@@ -21,6 +21,7 @@ clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 maxminddb = { version = "0.24", features = ["mmap"] }
 mime_guess = "2"
+minisign-verify = "0.2"
 r2d2 = "0.8"
 r2d2_sqlite = "0.25"
 rand = "0.8"
