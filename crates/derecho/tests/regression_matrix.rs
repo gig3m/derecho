@@ -900,3 +900,158 @@ async fn regression_8_exact_hour_uniques_salt_persistence_and_origin_guard() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn regression_9_overview_hybrid_badge_and_kpi_slice_pages() {
+    let mut cfg = Config::default();
+    cfg.server.admin_token = "adm_test".into();
+    cfg.sites = vec![derecho_core::config::SiteConfig {
+        id: "myblog".into(),
+        domains: vec!["myblog.example.com".into()],
+        ignore_paths: vec![],
+        goals: vec![],
+    }];
+    let (base, store, handle, _dir) = spawn_test_hub(cfg).await;
+    let client = reqwest::Client::new();
+    let now = chrono::Utc::now().timestamp();
+
+    let make_event = |path: &str,
+                      status: u16,
+                      kind: derecho_core::wire::TrafficKind,
+                      source: derecho_core::wire::EventSource,
+                      bot_name: Option<&str>,
+                      ai_referral: Option<&str>,
+                      vh: u8| {
+        derecho_core::wire::IngestEvent {
+            site_id: "myblog".into(),
+            ts: now - 120,
+            visitor_hash: [vh; 16],
+            path: path.into(),
+            status,
+            bytes: 1024,
+            referrer_host: ai_referral.map(|_| "chatgpt.com".into()),
+            traffic_kind: kind,
+            bot_name: bot_name.map(|s| s.into()),
+            bot_verified: bot_name.map(|_| true),
+            ai_referral: ai_referral.map(|s| s.into()),
+            country: Some("US".into()),
+            region: Some("TX".into()),
+            city: Some("Austin".into()),
+            browser: Some("Chrome".into()),
+            os: Some("Linux".into()),
+            device: Some("Desktop".into()),
+            utm_source: None,
+            utm_medium: None,
+            utm_campaign: None,
+            asn: None,
+            viewport: None,
+            source,
+            event_name: None,
+        }
+    };
+
+    assert!(store.writer().try_send_events(vec![
+        make_event(
+            "/pricing",
+            200,
+            derecho_core::wire::TrafficKind::Human,
+            derecho_core::wire::EventSource::Hybrid,
+            None,
+            Some("ChatGPT"),
+            1,
+        ),
+        make_event(
+            "/docs",
+            200,
+            derecho_core::wire::TrafficKind::AiCrawler,
+            derecho_core::wire::EventSource::Server,
+            Some("GPTBot"),
+            None,
+            2,
+        ),
+        make_event(
+            "/wp-login.php",
+            404,
+            derecho_core::wire::TrafficKind::Bot,
+            derecho_core::wire::EventSource::Server,
+            Some("scanner"),
+            None,
+            3,
+        ),
+        make_event(
+            "/about",
+            200,
+            derecho_core::wire::TrafficKind::Human,
+            derecho_core::wire::EventSource::Server,
+            None,
+            None,
+            4,
+        ),
+    ]));
+    store.writer().flush_blocking();
+
+    // Overview shows clean "Hybrid" mode badge (not "Verified 50%").
+    let ov_html = client
+        .get(format!("{base}/?token=adm_test"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        ov_html.contains(">Hybrid<"),
+        "expected Hybrid badge in overview"
+    );
+    assert!(
+        !ov_html.contains("Verified 50%"),
+        "misleading Verified % badge must not appear"
+    );
+
+    // Unauthenticated slice request returns 401.
+    let unauth = client
+        .get(format!("{base}/sites/myblog/pageviews"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Unknown slice & unknown site return 404.
+    let bad_slice = client
+        .get(format!("{base}/sites/myblog/nope?token=adm_test"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_slice.status(), reqwest::StatusCode::NOT_FOUND);
+    let bad_site = client
+        .get(format!("{base}/sites/missing/pageviews?token=adm_test"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_site.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // All 5 KPI slice routes return 200 with expected slice content.
+    for (slug, expected) in [
+        ("pageviews", "Hourly verified pageviews"),
+        ("visitors", "Hourly unique visitors"),
+        ("ai-referrals", "ChatGPT"),
+        ("ai-crawlers", "GPTBot"),
+        ("requests", "/wp-login.php"),
+    ] {
+        let resp = client
+            .get(format!(
+                "{base}/sites/myblog/{slug}?hours=24&token=adm_test"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "slice {slug}");
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.contains(expected),
+            "slice {slug} missing expected text {expected}"
+        );
+    }
+
+    handle.abort();
+}

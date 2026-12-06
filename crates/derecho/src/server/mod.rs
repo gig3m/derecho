@@ -97,6 +97,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let ui_routes = Router::new()
         .route("/", get(ui::handle_dashboard))
+        .route("/sites/{site_id}/{slice}", get(ui::handle_slice))
         .route("/login", post(ui::handle_login))
         .route(
             "/setup-password",

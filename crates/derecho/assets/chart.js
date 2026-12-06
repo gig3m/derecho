@@ -25,15 +25,24 @@
     });
   }
 
-  // 2. Site switcher
+  // 2. Site switcher (preserves active KPI slice page if on /sites/{id}/{slice})
   const siteSelect = document.getElementById("site-select");
   if (siteSelect) {
     siteSelect.addEventListener("change", () => {
       const cur = new URL(window.location.href);
-      const next = new URL("/", window.location.origin);
       const hours = cur.searchParams.get("hours");
-      if (siteSelect.value && siteSelect.value !== "all") {
-        next.searchParams.set("site", siteSelect.value);
+      const sliceMatch = cur.pathname.match(/^\/sites\/[^/]+\/([^/]+)$/);
+      let next;
+      if (sliceMatch && siteSelect.value && siteSelect.value !== "all") {
+        next = new URL(
+          `/sites/${encodeURIComponent(siteSelect.value)}/${sliceMatch[1]}`,
+          window.location.origin
+        );
+      } else {
+        next = new URL("/", window.location.origin);
+        if (siteSelect.value && siteSelect.value !== "all") {
+          next.searchParams.set("site", siteSelect.value);
+        }
       }
       if (hours) next.searchParams.set("hours", hours);
       window.location.href = next.toString();
@@ -339,12 +348,18 @@
     geometry = { pad, cw, ch, w, h };
 
     const isReqMode = canvas.dataset.mode === "requests";
+    const isAiTone = canvas.dataset.tone === "ai";
+    const isSingle = canvas.dataset.single === "true";
     const gridColor = getVar("--border") || "#c7cbd3";
     const mutedColor = getVar("--text-muted") || "#525763";
-    const primaryColor = isReqMode
+    const primaryColor = isAiTone
+      ? getVar("--ai") || "#2563eb"
+      : isReqMode
       ? getVar("--bot") || "#64748b"
       : getVar("--human") || "#e04f00";
-    const primaryFill = isReqMode
+    const primaryFill = isAiTone
+      ? "rgba(37, 99, 235, 0.14)"
+      : isReqMode
       ? "rgba(100, 116, 139, 0.14)"
       : getVar("--human-fill") || "rgba(224, 79, 0, 0.12)";
     const aiColor = getVar("--ai") || "#2563eb";
@@ -352,7 +367,9 @@
 
     const maxVal = Math.max(
       1,
-      ...data.map((d) => Math.max(d.pageviews || 0, d.ai_crawler_hits || 0))
+      ...data.map((d) =>
+        isSingle ? d.pageviews || 0 : Math.max(d.pageviews || 0, d.ai_crawler_hits || 0)
+      )
     );
 
     ctx.font = "12px Inter, system-ui, sans-serif";
@@ -401,7 +418,9 @@
     };
 
     drawSeries("pageviews", primaryColor, primaryFill);
-    drawSeries("ai_crawler_hits", aiColor, null);
+    if (!isSingle) {
+      drawSeries("ai_crawler_hits", aiColor, null);
+    }
 
     // Axis labels
     ctx.fillStyle = mutedColor;
@@ -425,10 +444,13 @@
       ctx.stroke();
       ctx.setLineDash([]);
 
-      for (const [key, color] of [
-        ["pageviews", primaryColor],
-        ["ai_crawler_hits", aiColor],
-      ]) {
+      const markers = isSingle
+        ? [["pageviews", primaryColor]]
+        : [
+            ["pageviews", primaryColor],
+            ["ai_crawler_hits", aiColor],
+          ];
+      for (const [key, color] of markers) {
         const y = pad.top + ch - ((data[hoverIdx][key] || 0) / maxVal) * ch;
         ctx.beginPath();
         ctx.arc(x, y, 4.5, 0, Math.PI * 2);
@@ -458,12 +480,19 @@
       renderChart(idx);
 
       const primaryLabel =
-        canvas.dataset.mode === "requests" ? "Log requests" : "Verified pageviews";
-      tooltip.innerHTML =
-        `<div class="tt-time">${fmtTooltip(pt.hour_ts)}</div>` +
-        `<div class="tt-row"><span>${primaryLabel}</span><strong>${pt.pageviews}</strong></div>` +
-        `<div class="tt-row"><span>AI crawlers</span><strong>${pt.ai_crawler_hits}</strong></div>` +
-        `<div class="tt-row"><span>Automated requests</span><strong>${pt.bot_hits}</strong></div>`;
+        canvas.dataset.primaryLabel ||
+        (canvas.dataset.mode === "requests" ? "Log requests" : "Verified pageviews");
+      if (canvas.dataset.single === "true") {
+        tooltip.innerHTML =
+          `<div class="tt-time">${fmtTooltip(pt.hour_ts)}</div>` +
+          `<div class="tt-row"><span>${primaryLabel}</span><strong>${pt.pageviews}</strong></div>`;
+      } else {
+        tooltip.innerHTML =
+          `<div class="tt-time">${fmtTooltip(pt.hour_ts)}</div>` +
+          `<div class="tt-row"><span>${primaryLabel}</span><strong>${pt.pageviews}</strong></div>` +
+          `<div class="tt-row"><span>AI crawlers</span><strong>${pt.ai_crawler_hits}</strong></div>` +
+          `<div class="tt-row"><span>Automated requests</span><strong>${pt.bot_hits}</strong></div>`;
+      }
       tooltip.classList.add("visible");
 
       const x = xFor(idx);

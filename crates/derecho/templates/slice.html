@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>derecho: {{ site_id }} · {{ slice_title }}</title>
+  <link rel="icon" href="/favicon.ico" sizes="32x32" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#141619" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="derecho" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a href="/?hours={{ hours }}" class="wordmark" title="All sites overview">derecho<span class="wordmark-slash">/</span></a>
+      <div class="site-select-wrap">
+        <select id="site-select" class="site-select" aria-label="Select site">
+          <option value="all">All sites</option>
+          {% for s in sites %}
+          <option value="{{ s }}" {% if s.as_str() == site_id.as_str() %}selected{% endif %}>{{ s }}</option>
+          {% endfor %}
+        </select>
+        <svg class="site-select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9"></polyline>
+        </svg>
+      </div>
+      <a href="/?hours={{ hours }}" class="nav-link">Overview</a>
+      <a href="/settings?site={{ site_id }}#site-{{ site_id }}" class="nav-link">Settings</a>
+    </div>
+    <div class="topbar-right">
+      <nav class="segmented" aria-label="Time range">
+        <a href="{{ self.url_hours(24) }}" class="{% if hours == 24 %}active{% endif %}">24h</a>
+        <a href="{{ self.url_hours(168) }}" class="{% if hours == 168 %}active{% endif %}">7d</a>
+        <a href="{{ self.url_hours(720) }}" class="{% if hours == 720 %}active{% endif %}">30d</a>
+        <a href="{{ self.url_hours(2160) }}" class="{% if hours == 2160 %}active{% endif %}">90d</a>
+      </nav>
+      <button id="theme-toggle" class="icon-btn" type="button" title="Toggle color theme" aria-label="Toggle color theme">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+      </button>
+      {% if has_auth %}
+      <a href="/logout" class="signout-link">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+          <polyline points="16 17 21 12 16 7"></polyline>
+          <line x1="21" y1="12" x2="9" y2="12"></line>
+        </svg>
+        <span>Sign out</span>
+      </a>
+      {% endif %}
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="slice-head">
+      <div class="slice-crumb">
+        <a href="/?site={{ site_id }}&hours={{ hours }}">&larr; {{ site_id }}</a>
+        <span>/</span>
+        <span class="slice-title">{{ slice_title }}</span>
+      </div>
+      <nav class="segmented" aria-label="Metric slice">
+        <a href="{{ self.url_slice("pageviews") }}" class="{% if slice_slug == "pageviews" %}active{% endif %}">Pageviews</a>
+        <a href="{{ self.url_slice("visitors") }}" class="{% if slice_slug == "visitors" %}active{% endif %}">Visitors</a>
+        <a href="{{ self.url_slice("ai-referrals") }}" class="{% if slice_slug == "ai-referrals" %}active{% endif %}">AI referrals</a>
+        <a href="{{ self.url_slice("ai-crawlers") }}" class="{% if slice_slug == "ai-crawlers" %}active{% endif %}">AI crawlers</a>
+        <a href="{{ self.url_slice("requests") }}" class="{% if slice_slug == "requests" %}active{% endif %}">Log requests</a>
+      </nav>
+    </div>
+
+    <section class="stage" aria-label="{{ slice_title }} overview">
+      <div class="kpi-strip kpi-strip-4">
+        {% for k in kpis %}
+        <div class="kpi" {% if !k.tooltip.is_empty() %}title="{{ k.tooltip }}"{% endif %}>
+          <div class="kpi-label">{{ k.label }}{% if let Some(d) = k.delta %} <span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-val {{ k.val_class }}">{{ k.value }}</div>
+          <div class="kpi-sub">{{ k.sub }}</div>
+        </div>
+        {% endfor %}
+      </div>
+
+      <div class="chart-section">
+        <div class="section-head">
+          <h2>{{ chart_heading }}</h2>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch {{ chart_swatch }}"></span>{{ chart_label }}</span>
+          </div>
+        </div>
+        {% if timeseries_empty %}
+        <p class="empty">No {{ slice_title }} recorded in this time window yet.</p>
+        {% else %}
+        <div class="chart-wrap">
+          <canvas id="ts-chart" data-single="true" data-mode="{{ chart_mode }}" data-tone="{{ chart_tone }}" data-primary-label="{{ chart_label }}" data-series="{{ timeseries_json }}"></canvas>
+          <div id="chart-tooltip" class="chart-tooltip" role="status" aria-live="polite"></div>
+        </div>
+        {% endif %}
+      </div>
+    </section>
+
+    <div class="grid-2">
+      {% for block in tables %}
+      <section class="block">
+        <h2>{{ block.title }}</h2>
+        {% if block.rows.is_empty() %}
+        <p class="empty">{{ block.empty_msg }}</p>
+        {% else %}
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>{{ block.col_label }}</th>
+                {% if !block.col_extra.is_empty() %}
+                <th class="num">{{ block.col_extra }}</th>
+                {% endif %}
+                <th class="num">{{ block.col_val }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in block.rows %}
+              <tr>
+                <td class="{% if block.mono %}mono{% endif %}">
+                  {% if let Some(href) = row.href %}
+                  <a href="{{ href }}" class="row-link">{{ row.label }}</a>
+                  {% else %}
+                  {{ row.label }}
+                  {% endif %}
+                </td>
+                {% if !block.col_extra.is_empty() %}
+                <td class="num muted">{{ row.extra }}</td>
+                {% endif %}
+                <td class="num">{{ row.value }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </section>
+      {% endfor %}
+    </div>
+
+    <section class="block" id="recent">
+      <div class="section-head">
+        <h2>Recent {{ slice_title }}</h2>
+      </div>
+      {% if recent_events.is_empty() %}
+      <p class="empty">No matching recent events recorded yet.</p>
+      {% else %}
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Path</th>
+              <th>Location</th>
+              <th>Client</th>
+              <th>Referrer</th>
+              <th>Capture</th>
+              <th class="num">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for ev in recent_events %}
+            <tr class="{% if ev.traffic_kind == "human" && (ev.source == "hybrid" || ev.source == "js") %}row-human{% else if ev.traffic_kind == "human" %}row-unverified{% else if ev.traffic_kind == "ai_crawler" %}row-ai{% else %}row-bot{% endif %}">
+              <td class="muted" data-ts="{{ ev.ts }}">{{ ev.ts }}</td>
+              <td class="mono">{{ ev.path }}</td>
+              <td class="muted">{{ ev.format_location() }}</td>
+              <td class="mono"><span class="kind-dot {% if ev.traffic_kind == "human" && (ev.source == "server" || ev.source == "pixel") %}unverified{% else %}{{ ev.traffic_kind }}{% endif %}" aria-hidden="true"></span>{{ ev.format_client() }}</td>
+              <td class="mono muted">
+                {% if let Some(ai) = ev.ai_referral %}<span class="ai-note">{{ ai }}</span> {% endif %}{% if let Some(r) = ev.referrer_host %}{{ r }}{% else if ev.traffic_kind == "ai_crawler" %}<span class="ai-note">AI crawler</span>{% else if ev.traffic_kind != "human" %}automated{% else %}direct{% endif %}
+              </td>
+              <td><span class="cap-badge cap-{{ ev.source }}" title="{{ ev.source_tooltip() }}">{{ ev.source_label() }}</span></td>
+              <td class="num {% if ev.status >= 400 %}status-err{% else %}muted{% endif %}">{{ ev.status }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if recent_page > 1 || recent_has_next %}
+      <div class="pager">
+        {% if recent_page > 1 %}
+        <a href="{{ self.url_recent_prev() }}" class="pager-btn">&larr; Newer</a>
+        {% else %}
+        <span class="pager-btn disabled">&larr; Newer</span>
+        {% endif %}
+        <span class="muted">Page {{ recent_page }}</span>
+        {% if recent_has_next %}
+        <a href="{{ self.url_recent_next() }}" class="pager-btn">Older &rarr;</a>
+        {% else %}
+        <span class="pager-btn disabled">Older &rarr;</span>
+        {% endif %}
+      </div>
+      {% endif %}
+      {% endif %}
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    derecho/ · <a href="/?site={{ site_id }}&hours={{ hours }}">Back to {{ site_id }}</a> · <a href="/?hours={{ hours }}">All sites</a> · <a href="/settings?site={{ site_id }}#site-{{ site_id }}">Site settings</a>
+  </footer>
+
+  <script src="/assets/chart.js"></script>
+</body>
+</html>

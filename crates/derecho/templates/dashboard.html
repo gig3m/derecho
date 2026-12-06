@@ -85,8 +85,8 @@
 
     <section class="stage" aria-label="Traffic overview">
       <div class="kpi-strip">
-        <div class="kpi" title="{{ report.overview.hybrid_views }} log + browser, {{ report.overview.js_only_views }} browser-only">
-          <div class="kpi-label">Pageviews {% if !is_log_only %}{% if let Some(d) = pv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}{% endif %}</div>
+        <a class="kpi kpi-link" href="/sites/{{ site_id }}/pageviews?hours={{ hours }}" title="{{ report.overview.hybrid_views }} log + browser, {{ report.overview.js_only_views }} browser-only">
+          <div class="kpi-label">Pageviews {% if !is_log_only %}{% if let Some(d) = pv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}{% endif %}<span class="kpi-arrow" aria-hidden="true">&nearr;</span></div>
           {% if is_log_only %}
           <div class="kpi-val muted">&mdash;</div>
           <div class="kpi-sub">Requires d.js</div>
@@ -94,9 +94,9 @@
           <div class="kpi-val human">{{ report.overview.pageviews }}</div>
           <div class="kpi-sub">{{ report.sessions.format_pages_per_visit() }} per visit</div>
           {% endif %}
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">Visitors {% if !is_log_only %}{% if let Some(d) = uv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}{% endif %}</div>
+        </a>
+        <a class="kpi kpi-link" href="/sites/{{ site_id }}/visitors?hours={{ hours }}">
+          <div class="kpi-label">Visitors {% if !is_log_only %}{% if let Some(d) = uv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}{% endif %}<span class="kpi-arrow" aria-hidden="true">&nearr;</span></div>
           {% if is_log_only %}
           <div class="kpi-val muted">&mdash;</div>
           <div class="kpi-sub">Requires d.js</div>
@@ -104,22 +104,22 @@
           <div class="kpi-val">{{ report.overview.unique_visitors }}</div>
           <div class="kpi-sub">{{ report.sessions.visits }} visits · {{ report.sessions.bounce_rate_pct }}% bounce · {{ report.sessions.format_duration() }}</div>
           {% endif %}
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">AI referrals {% if let Some(d) = ai_ref_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+        </a>
+        <a class="kpi kpi-link" href="/sites/{{ site_id }}/ai-referrals?hours={{ hours }}">
+          <div class="kpi-label">AI referrals {% if let Some(d) = ai_ref_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}<span class="kpi-arrow" aria-hidden="true">&nearr;</span></div>
           <div class="kpi-val ai">{{ report.overview.ai_referral_views }}</div>
           <div class="kpi-sub">From AI search</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">AI crawlers {% if let Some(d) = ai_crawl_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+        </a>
+        <a class="kpi kpi-link" href="/sites/{{ site_id }}/ai-crawlers?hours={{ hours }}">
+          <div class="kpi-label">AI crawlers {% if let Some(d) = ai_crawl_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}<span class="kpi-arrow" aria-hidden="true">&nearr;</span></div>
           <div class="kpi-val ai">{{ report.overview.ai_crawler_hits }}</div>
           <div class="kpi-sub">LLM bots &amp; fetchers</div>
-        </div>
-        <div class="kpi" title="{{ unverified_requests }} unverified browser-like requests, {{ automated_requests }} automated/monitor/crawler requests">
-          <div class="kpi-label">Log requests {% if let Some(d) = req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+        </a>
+        <a class="kpi kpi-link" href="/sites/{{ site_id }}/requests?hours={{ hours }}" title="{{ unverified_requests }} unverified browser-like requests, {{ automated_requests }} automated/monitor/crawler requests">
+          <div class="kpi-label">Log requests {% if let Some(d) = req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}<span class="kpi-arrow" aria-hidden="true">&nearr;</span></div>
           <div class="kpi-val">{{ server_requests }}</div>
           <div class="kpi-sub">{{ unverified_requests }} unverified · {{ automated_requests }} automated</div>
-        </div>
+        </a>
       </div>
 
       <div class="chart-section">

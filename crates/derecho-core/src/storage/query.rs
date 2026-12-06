@@ -812,6 +812,7 @@ pub fn query_recent_events_page(
         Some("bots") => " AND traffic_kind IN ('bot', 'ai_crawler')",
         Some("bot") => " AND traffic_kind = 'bot'",
         Some("ai_crawler") => " AND traffic_kind = 'ai_crawler'",
+        Some("ai_referral") => " AND ai_referral IS NOT NULL AND ai_referral != ''",
         _ => "",
     };
     let sql = format!(
@@ -1829,4 +1830,302 @@ pub fn query_goals(
         });
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CountRow {
+    pub label: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SliceTimePoint {
+    pub hour_ts: i64,
+    pub value: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiReferralsSlice {
+    pub unique_visitors: i64,
+    pub by_engine: Vec<CountRow>,
+    pub top_pages: Vec<CountRow>,
+    pub timeseries: Vec<SliceTimePoint>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiCrawlersSlice {
+    pub top_paths: Vec<CountRow>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RequestsSlice {
+    pub status_buckets: Vec<CountRow>,
+    pub top_bots: Vec<CountRow>,
+    pub top_paths: Vec<CountRow>,
+    pub errors_4xx: i64,
+    pub errors_5xx: i64,
+    pub timeseries: Vec<SliceTimePoint>,
+}
+
+pub fn query_visitors_timeseries(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    verified_only: bool,
+) -> rusqlite::Result<Vec<SliceTimePoint>> {
+    let source_clause = if verified_only {
+        " AND source IN ('hybrid', 'js')"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT (ts / 3600) * 3600 AS hour_ts, COUNT(DISTINCT visitor_hash)
+         FROM raw_events
+         WHERE site_id = ?1
+           AND ts >= ?2 AND ts <= ?3
+           AND traffic_kind = 'human'
+           AND event_name IS NULL
+           AND status < 500
+           {source_clause}
+         GROUP BY hour_ts
+         ORDER BY hour_ts ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![site_id, from_ts, to_ts], |r| {
+        Ok(SliceTimePoint {
+            hour_ts: r.get(0)?,
+            value: r.get(1)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn query_ai_referrals_slice(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    limit: usize,
+    verified_only: bool,
+) -> rusqlite::Result<AiReferralsSlice> {
+    let source_clause = if verified_only {
+        " AND source IN ('hybrid', 'js')"
+    } else {
+        ""
+    };
+    let base_where = format!(
+        "site_id = ?1
+           AND ts >= ?2 AND ts <= ?3
+           AND traffic_kind = 'human'
+           AND event_name IS NULL
+           AND status < 500
+           AND ai_referral IS NOT NULL AND ai_referral != ''
+           {source_clause}"
+    );
+
+    let unique_visitors: i64 = conn.query_row(
+        &format!("SELECT COUNT(DISTINCT visitor_hash) FROM raw_events WHERE {base_where}"),
+        params![site_id, from_ts, to_ts],
+        |r| r.get(0),
+    )?;
+
+    let mut stmt_eng = conn.prepare(&format!(
+        "SELECT ai_referral, COUNT(*) AS c
+         FROM raw_events
+         WHERE {base_where}
+         GROUP BY ai_referral
+         ORDER BY c DESC
+         LIMIT ?4"
+    ))?;
+    let by_engine = stmt_eng
+        .query_map(params![site_id, from_ts, to_ts, limit as i64], |r| {
+            Ok(CountRow {
+                label: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut stmt_pages = conn.prepare(&format!(
+        "SELECT path, COUNT(*) AS c
+         FROM raw_events
+         WHERE {base_where}
+         GROUP BY path
+         ORDER BY c DESC
+         LIMIT ?4"
+    ))?;
+    let top_pages = stmt_pages
+        .query_map(params![site_id, from_ts, to_ts, limit as i64], |r| {
+            Ok(CountRow {
+                label: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut stmt_ts = conn.prepare(&format!(
+        "SELECT (ts / 3600) * 3600 AS hour_ts, COUNT(*) AS c
+         FROM raw_events
+         WHERE {base_where}
+         GROUP BY hour_ts
+         ORDER BY hour_ts ASC"
+    ))?;
+    let timeseries = stmt_ts
+        .query_map(params![site_id, from_ts, to_ts], |r| {
+            Ok(SliceTimePoint {
+                hour_ts: r.get(0)?,
+                value: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(AiReferralsSlice {
+        unique_visitors,
+        by_engine,
+        top_pages,
+        timeseries,
+    })
+}
+
+pub fn query_ai_crawlers_slice(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    limit: usize,
+) -> rusqlite::Result<AiCrawlersSlice> {
+    let mut stmt = conn.prepare(
+        "SELECT path, COUNT(*) AS c
+         FROM raw_events
+         WHERE site_id = ?1
+           AND ts >= ?2 AND ts <= ?3
+           AND traffic_kind = 'ai_crawler'
+         GROUP BY path
+         ORDER BY c DESC
+         LIMIT ?4",
+    )?;
+    let top_paths = stmt
+        .query_map(params![site_id, from_ts, to_ts, limit as i64], |r| {
+            Ok(CountRow {
+                label: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(AiCrawlersSlice { top_paths })
+}
+
+pub fn query_requests_slice(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    limit: usize,
+) -> rusqlite::Result<RequestsSlice> {
+    let mut stmt_status = conn.prepare(
+        "SELECT
+            CASE
+                WHEN status >= 200 AND status < 300 THEN '2xx'
+                WHEN status >= 300 AND status < 400 THEN '3xx'
+                WHEN status >= 400 AND status < 500 THEN '4xx'
+                WHEN status >= 500 THEN '5xx'
+                ELSE 'Other'
+            END AS bucket,
+            COUNT(*) AS c
+         FROM raw_events
+         WHERE site_id = ?1
+           AND ts >= ?2 AND ts <= ?3
+           AND source IN ('server', 'pixel')
+           AND traffic_kind != 'ai_crawler'
+         GROUP BY bucket
+         ORDER BY bucket ASC",
+    )?;
+    let status_buckets = stmt_status
+        .query_map(params![site_id, from_ts, to_ts], |r| {
+            Ok(CountRow {
+                label: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let errors_4xx = status_buckets
+        .iter()
+        .find(|b| b.label == "4xx")
+        .map(|b| b.count)
+        .unwrap_or(0);
+    let errors_5xx = status_buckets
+        .iter()
+        .find(|b| b.label == "5xx")
+        .map(|b| b.count)
+        .unwrap_or(0);
+
+    let mut stmt_bots = conn.prepare(
+        "SELECT COALESCE(NULLIF(bot_name, ''), 'Automated / Unknown') AS name, COUNT(*) AS c
+         FROM raw_events
+         WHERE site_id = ?1
+           AND ts >= ?2 AND ts <= ?3
+           AND traffic_kind = 'bot'
+         GROUP BY name
+         ORDER BY c DESC
+         LIMIT ?4",
+    )?;
+    let top_bots = stmt_bots
+        .query_map(params![site_id, from_ts, to_ts, limit as i64], |r| {
+            Ok(CountRow {
+                label: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut stmt_paths = conn.prepare(
+        "SELECT path, COUNT(*) AS c
+         FROM raw_events
+         WHERE site_id = ?1
+           AND ts >= ?2 AND ts <= ?3
+           AND source IN ('server', 'pixel')
+           AND traffic_kind != 'ai_crawler'
+         GROUP BY path
+         ORDER BY c DESC
+         LIMIT ?4",
+    )?;
+    let top_paths = stmt_paths
+        .query_map(params![site_id, from_ts, to_ts, limit as i64], |r| {
+            Ok(CountRow {
+                label: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut stmt_ts = conn.prepare(
+        "SELECT (ts / 3600) * 3600 AS hour_ts, COUNT(*) AS c
+         FROM raw_events
+         WHERE site_id = ?1
+           AND ts >= ?2 AND ts <= ?3
+           AND source IN ('server', 'pixel')
+           AND traffic_kind != 'ai_crawler'
+         GROUP BY hour_ts
+         ORDER BY hour_ts ASC",
+    )?;
+    let timeseries = stmt_ts
+        .query_map(params![site_id, from_ts, to_ts], |r| {
+            Ok(SliceTimePoint {
+                hour_ts: r.get(0)?,
+                value: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(RequestsSlice {
+        status_buckets,
+        top_bots,
+        top_paths,
+        errors_4xx,
+        errors_5xx,
+        timeseries,
+    })
 }

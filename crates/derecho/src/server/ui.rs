@@ -10,8 +10,9 @@ use derecho_core::auth::{
 };
 use derecho_core::client::extract_client_ip;
 use derecho_core::storage::query::{
-    RecentEvent, ReportFilter, SiteReport, query_fleet_overview, query_goals,
-    query_recent_events_page, query_site_report_filtered, site_has_browser_data,
+    RecentEvent, ReportFilter, SiteReport, query_ai_crawlers_slice, query_ai_referrals_slice,
+    query_fleet_overview, query_goals, query_recent_events_page, query_requests_slice,
+    query_site_report_filtered, query_visitors_timeseries, site_has_browser_data,
 };
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -911,7 +912,7 @@ async fn render_overview(
             quiet_sites.push(c.site_id.clone());
         }
 
-        // Capture quality summary for the card (always uses full capture denominator so verified_only doesn't skew %)
+        // Capture mode badge for the card (plain mode label; exact counts & log-match rate in tooltip)
         let verified_pv = c.overview.hybrid_views + c.overview.js_only_views;
         let total_capture_pv = verified_pv + c.overview.server_only_views;
         let (capture_badge_label, capture_badge_class, capture_tooltip) = if total_capture_pv == 0 {
@@ -921,12 +922,13 @@ async fn render_overview(
                 "No human pageviews in this window".to_string(),
             )
         } else if c.overview.hybrid_views > 0 {
-            let pct = ((verified_pv as f64 / total_capture_pv as f64) * 100.0).round() as i64;
+            let match_pct = ((c.overview.hybrid_views as f64 / verified_pv.max(1) as f64) * 100.0)
+                .round() as i64;
             (
-                format!("Verified {pct}%"),
+                "Hybrid".to_string(),
                 "cap-hybrid".to_string(),
                 format!(
-                    "{} verified (log + browser), {} browser-only, {} log-only",
+                    "{} log + browser ({match_pct}% log-matched), {} browser-only, {} unverified log",
                     c.overview.hybrid_views, c.overview.js_only_views, c.overview.server_only_views
                 ),
             )
@@ -940,12 +942,11 @@ async fn render_overview(
                 ),
             )
         } else if verified_pv > 0 {
-            let pct = ((verified_pv as f64 / total_capture_pv as f64) * 100.0).round() as i64;
             (
-                format!("Browser {pct}%"),
+                "Browser".to_string(),
                 "cap-js".to_string(),
                 format!(
-                    "{} browser-only, {} log-only",
+                    "{} browser-only, {} unverified log",
                     c.overview.js_only_views, c.overview.server_only_views
                 ),
             )
@@ -1763,6 +1764,1025 @@ pub async fn handle_settings(
         hub_origin,
         webhooks,
         site_items,
+    };
+
+    match tmpl.render() {
+        Ok(html) => finish_html_response(&state, &headers, q.token.as_deref(), html),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+fn url_encode_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SliceQuery {
+    pub hours: Option<i64>,
+    pub rpage: Option<usize>,
+    pub token: Option<String>,
+}
+
+struct SliceKpi {
+    label: String,
+    value: String,
+    val_class: String,
+    sub: String,
+    delta: Option<String>,
+    tooltip: String,
+}
+
+struct SliceRow {
+    label: String,
+    extra: String,
+    value: String,
+    href: Option<String>,
+}
+
+struct SliceTable {
+    title: String,
+    col_label: String,
+    col_extra: String,
+    col_val: String,
+    mono: bool,
+    empty_msg: String,
+    rows: Vec<SliceRow>,
+}
+
+#[derive(Template)]
+#[template(path = "slice.html")]
+struct SliceTemplate {
+    site_id: String,
+    sites: Vec<String>,
+    hours: i64,
+    has_auth: bool,
+    slice_slug: String,
+    slice_title: String,
+    kpis: Vec<SliceKpi>,
+    chart_heading: String,
+    chart_label: String,
+    chart_mode: String,
+    chart_tone: String,
+    chart_swatch: String,
+    timeseries_empty: bool,
+    timeseries_json: String,
+    tables: Vec<SliceTable>,
+    recent_events: Vec<RecentEvent>,
+    recent_page: usize,
+    recent_has_next: bool,
+}
+
+impl SliceTemplate {
+    fn url_hours(&self, hours: i64) -> String {
+        format!("/sites/{}/{}?hours={hours}", self.site_id, self.slice_slug)
+    }
+
+    fn url_slice(&self, slug: &str) -> String {
+        format!("/sites/{}/{}?hours={}", self.site_id, slug, self.hours)
+    }
+
+    fn url_recent_prev(&self) -> String {
+        let prev = self.recent_page.saturating_sub(1).max(1);
+        format!(
+            "/sites/{}/{}?hours={}&rpage={prev}#recent",
+            self.site_id, self.slice_slug, self.hours
+        )
+    }
+
+    fn url_recent_next(&self) -> String {
+        let next = self.recent_page + 1;
+        format!(
+            "/sites/{}/{}?hours={}&rpage={next}#recent",
+            self.site_id, self.slice_slug, self.hours
+        )
+    }
+}
+
+pub async fn handle_slice(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((site_id, slice)): Path<(String, String)>,
+    Query(q): Query<SliceQuery>,
+) -> Response {
+    if !authorize_dashboard(&state, &headers, q.token.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(render_login_html(&state, None)),
+        )
+            .into_response();
+    }
+
+    if !state.catalog.has_site(&site_id) {
+        return (StatusCode::NOT_FOUND, "Unknown site").into_response();
+    }
+
+    let slice_slug = match slice.as_str() {
+        "pageviews" | "visitors" | "ai-referrals" | "ai-crawlers" | "requests" => slice,
+        _ => return (StatusCode::NOT_FOUND, "Unknown slice").into_response(),
+    };
+
+    let hours = q.hours.unwrap_or(24).clamp(1, 24 * 365);
+    let recent_page = q.rpage.unwrap_or(1).clamp(1, 500);
+    const RECENT_PAGE_SIZE: usize = 10;
+
+    let to_ts = Utc::now().timestamp();
+    let from_ts = to_ts - hours * 3600;
+    let probe_has_djs = state
+        .script_probes
+        .read()
+        .ok()
+        .and_then(|g| g.get(&site_id).map(|p| p.installed && p.matched_site))
+        .unwrap_or(false);
+    let site_goals = state
+        .catalog
+        .site_by_id(&site_id)
+        .map(|s| s.goals)
+        .unwrap_or_default();
+
+    let store = state.store.clone();
+    let q_site = site_id.clone();
+    let q_slug = slice_slug.clone();
+    let fetched = tokio::task::spawn_blocking(move || {
+        let conn = store.read_conn()?;
+        let has_js = site_has_browser_data(&conn, &q_site, from_ts, to_ts)?;
+        let is_log_only = !has_js && !probe_has_djs;
+        let filter = ReportFilter {
+            verified_only: !is_log_only,
+            ..Default::default()
+        };
+        let mut report = query_site_report_filtered(&conn, &q_site, from_ts, to_ts, 25, &filter)?;
+        if !site_goals.is_empty() {
+            report.goals = query_goals(
+                &conn,
+                &q_site,
+                &site_goals,
+                report.overview.from_ts,
+                report.overview.to_ts,
+                &filter,
+                report.overview.unique_visitors,
+            )?;
+        }
+
+        let visitors_ts = if q_slug == "visitors" {
+            query_visitors_timeseries(&conn, &q_site, from_ts, to_ts, !is_log_only)?
+        } else {
+            Vec::new()
+        };
+        let ai_ref_slice = if q_slug == "ai-referrals" {
+            query_ai_referrals_slice(&conn, &q_site, from_ts, to_ts, 25, !is_log_only)?
+        } else {
+            Default::default()
+        };
+        let ai_crawl_slice = if q_slug == "ai-crawlers" {
+            query_ai_crawlers_slice(&conn, &q_site, from_ts, to_ts, 25)?
+        } else {
+            Default::default()
+        };
+        let req_slice = if q_slug == "requests" {
+            query_requests_slice(&conn, &q_site, from_ts, to_ts, 25)?
+        } else {
+            Default::default()
+        };
+
+        let kind_param = match q_slug.as_str() {
+            "pageviews" | "visitors" => {
+                if is_log_only {
+                    Some("requests")
+                } else {
+                    Some("visits")
+                }
+            }
+            "ai-referrals" => Some("ai_referral"),
+            "ai-crawlers" => Some("ai_crawler"),
+            "requests" => Some("requests"),
+            _ => None,
+        };
+        let offset = (recent_page - 1) * RECENT_PAGE_SIZE;
+        let mut recent =
+            query_recent_events_page(&conn, &q_site, kind_param, RECENT_PAGE_SIZE + 1, offset)?;
+        let has_next = recent.len() > RECENT_PAGE_SIZE;
+        recent.truncate(RECENT_PAGE_SIZE);
+
+        Ok::<_, derecho_core::storage::StorageError>((
+            report,
+            is_log_only,
+            visitors_ts,
+            ai_ref_slice,
+            ai_crawl_slice,
+            req_slice,
+            recent,
+            has_next,
+        ))
+    })
+    .await;
+
+    let (
+        report,
+        is_log_only,
+        visitors_ts,
+        ai_ref_slice,
+        ai_crawl_slice,
+        req_slice,
+        recent_events,
+        recent_has_next,
+    ) = match fetched {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    #[derive(serde::Serialize)]
+    struct SinglePoint {
+        hour_ts: i64,
+        pageviews: i64,
+        ai_crawler_hits: i64,
+        bot_hits: i64,
+    }
+
+    let prev = report.previous.as_ref();
+    let (
+        slice_title,
+        kpis,
+        chart_heading,
+        chart_label,
+        chart_mode,
+        chart_tone,
+        chart_swatch,
+        points,
+        tables,
+    ) = match slice_slug.as_str() {
+        "pageviews" => {
+            let verified_pv = report.overview.hybrid_views + report.overview.js_only_views;
+            let match_pct = if verified_pv > 0 {
+                ((report.overview.hybrid_views as f64 / verified_pv as f64) * 100.0).round() as i64
+            } else {
+                0
+            };
+            let kpis = vec![
+                SliceKpi {
+                    label: "Verified pageviews".into(),
+                    value: if is_log_only {
+                        "—".into()
+                    } else {
+                        report.overview.pageviews.to_string()
+                    },
+                    val_class: if is_log_only { "muted" } else { "human" }.into(),
+                    sub: if is_log_only {
+                        "Requires d.js".into()
+                    } else {
+                        format!("{} per visit", report.sessions.format_pages_per_visit())
+                    },
+                    delta: if is_log_only {
+                        None
+                    } else {
+                        prev.and_then(|p| format_delta(report.overview.pageviews, p.pageviews))
+                    },
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Log + browser".into(),
+                    value: report.overview.hybrid_views.to_string(),
+                    val_class: String::new(),
+                    sub: "Deduplicated hybrid views".into(),
+                    delta: None,
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Browser only".into(),
+                    value: report.overview.js_only_views.to_string(),
+                    val_class: String::new(),
+                    sub: "JS beacon without server log".into(),
+                    delta: None,
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Log match rate".into(),
+                    value: format!("{match_pct}%"),
+                    val_class: String::new(),
+                    sub: "Share of browser views matched to logs".into(),
+                    delta: None,
+                    tooltip: "hybrid_views / verified_pageviews".into(),
+                },
+            ];
+            let points: Vec<SinglePoint> = report
+                .timeseries
+                .iter()
+                .map(|p| SinglePoint {
+                    hour_ts: p.hour_ts,
+                    pageviews: p.pageviews,
+                    ai_crawler_hits: 0,
+                    bot_hits: 0,
+                })
+                .collect();
+            let pages_rows = report
+                .top_pages
+                .iter()
+                .map(|p| SliceRow {
+                    label: p.path.clone(),
+                    extra: String::new(),
+                    value: p.pageviews.to_string(),
+                    href: Some(format!(
+                        "/?site={}&hours={hours}&page={}",
+                        site_id,
+                        url_encode_param(&p.path)
+                    )),
+                })
+                .collect();
+            let ref_rows = report
+                .top_referrers
+                .iter()
+                .map(|r| SliceRow {
+                    label: r.referrer_host.clone(),
+                    extra: r.ai_referral.clone().unwrap_or_default(),
+                    value: r.hits.to_string(),
+                    href: Some(format!(
+                        "/?site={}&hours={hours}&ref={}",
+                        site_id,
+                        url_encode_param(&r.referrer_host)
+                    )),
+                })
+                .collect();
+            let camp_rows = report
+                .campaigns
+                .iter()
+                .map(|c| SliceRow {
+                    label: format!("{} / {} / {}", c.utm_source, c.utm_medium, c.utm_campaign),
+                    extra: String::new(),
+                    value: c.hits.to_string(),
+                    href: None,
+                })
+                .collect();
+            let goal_rows = report
+                .goals
+                .iter()
+                .map(|g| SliceRow {
+                    label: g.name.clone(),
+                    extra: format!("{:.1}%", g.conversion_rate_pct),
+                    value: g.conversions.to_string(),
+                    href: None,
+                })
+                .collect();
+            let tables = vec![
+                SliceTable {
+                    title: if is_log_only {
+                        "Top requested paths".into()
+                    } else {
+                        "Top pages".into()
+                    },
+                    col_label: "Path".into(),
+                    col_extra: String::new(),
+                    col_val: if is_log_only {
+                        "Requests".into()
+                    } else {
+                        "Views".into()
+                    },
+                    mono: true,
+                    empty_msg: if is_log_only {
+                        "No log requests recorded yet.".into()
+                    } else {
+                        "No verified pageviews recorded yet.".into()
+                    },
+                    rows: pages_rows,
+                },
+                SliceTable {
+                    title: "Top referrers".into(),
+                    col_label: "Referrer".into(),
+                    col_extra: "Tag".into(),
+                    col_val: "Views".into(),
+                    mono: true,
+                    empty_msg: "No referrers recorded yet.".into(),
+                    rows: ref_rows,
+                },
+                SliceTable {
+                    title: "UTM campaigns".into(),
+                    col_label: "Source / Medium / Campaign".into(),
+                    col_extra: String::new(),
+                    col_val: "Visits".into(),
+                    mono: true,
+                    empty_msg: "No UTM campaign traffic in this window.".into(),
+                    rows: camp_rows,
+                },
+                SliceTable {
+                    title: "Goals & conversions".into(),
+                    col_label: "Goal".into(),
+                    col_extra: "Conv. rate".into(),
+                    col_val: "Hits".into(),
+                    mono: false,
+                    empty_msg: "No goals configured for this site.".into(),
+                    rows: goal_rows,
+                },
+            ];
+            (
+                "Pageviews",
+                kpis,
+                if is_log_only {
+                    "Hourly unverified log requests"
+                } else {
+                    "Hourly verified pageviews"
+                },
+                if is_log_only {
+                    "Unverified log requests"
+                } else {
+                    "Verified pageviews"
+                },
+                if is_log_only { "requests" } else { "visits" },
+                if is_log_only { "requests" } else { "human" },
+                if is_log_only { "req" } else { "human" },
+                points,
+                tables,
+            )
+        }
+        "visitors" => {
+            let kpis = vec![
+                SliceKpi {
+                    label: "Unique visitors".into(),
+                    value: if is_log_only {
+                        "—".into()
+                    } else {
+                        report.overview.unique_visitors.to_string()
+                    },
+                    val_class: if is_log_only { "muted" } else { "human" }.into(),
+                    sub: if is_log_only {
+                        "Requires d.js".into()
+                    } else {
+                        format!("{} online now", report.live_visitors)
+                    },
+                    delta: if is_log_only {
+                        None
+                    } else {
+                        prev.and_then(|p| {
+                            format_delta(report.overview.unique_visitors, p.unique_visitors)
+                        })
+                    },
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Sessions".into(),
+                    value: if is_log_only {
+                        "—".into()
+                    } else {
+                        report.sessions.visits.to_string()
+                    },
+                    val_class: if is_log_only { "muted" } else { "" }.into(),
+                    sub: if is_log_only {
+                        "Requires d.js".into()
+                    } else {
+                        format!("{} pages/visit", report.sessions.format_pages_per_visit())
+                    },
+                    delta: None,
+                    tooltip: "30-minute inactivity session window".into(),
+                },
+                SliceKpi {
+                    label: "Bounce rate".into(),
+                    value: if is_log_only {
+                        "—".into()
+                    } else {
+                        format!("{}%", report.sessions.bounce_rate_pct)
+                    },
+                    val_class: if is_log_only { "muted" } else { "" }.into(),
+                    sub: if is_log_only {
+                        "Requires d.js".into()
+                    } else {
+                        "Single-page sessions".into()
+                    },
+                    delta: None,
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Avg duration".into(),
+                    value: if is_log_only {
+                        "—".into()
+                    } else {
+                        report.sessions.format_duration()
+                    },
+                    val_class: if is_log_only { "muted" } else { "" }.into(),
+                    sub: if is_log_only {
+                        "Requires d.js".into()
+                    } else {
+                        "Time between first and last hit".into()
+                    },
+                    delta: None,
+                    tooltip: String::new(),
+                },
+            ];
+            let points: Vec<SinglePoint> = visitors_ts
+                .iter()
+                .map(|p| SinglePoint {
+                    hour_ts: p.hour_ts,
+                    pageviews: p.value,
+                    ai_crawler_hits: 0,
+                    bot_hits: 0,
+                })
+                .collect();
+            let countries = report
+                .geo
+                .iter()
+                .map(|g| SliceRow {
+                    label: g.country.clone(),
+                    extra: String::new(),
+                    value: g.hits.to_string(),
+                    href: Some(format!(
+                        "/?site={}&hours={hours}&country={}",
+                        site_id,
+                        url_encode_param(&g.country)
+                    )),
+                })
+                .collect();
+            let cities = report
+                .geo_locations
+                .iter()
+                .map(|g| {
+                    let lbl = if g.region.is_empty() {
+                        format!("{}, {}", g.city, g.country)
+                    } else {
+                        format!("{}, {}, {}", g.city, g.region, g.country)
+                    };
+                    SliceRow {
+                        label: lbl,
+                        extra: String::new(),
+                        value: g.hits.to_string(),
+                        href: Some(format!(
+                            "/?site={}&hours={hours}&city={}",
+                            site_id,
+                            url_encode_param(&g.city)
+                        )),
+                    }
+                })
+                .collect();
+            let browsers = report
+                .browsers
+                .iter()
+                .map(|b| SliceRow {
+                    label: b.name.clone(),
+                    extra: String::new(),
+                    value: b.hits.to_string(),
+                    href: Some(format!(
+                        "/?site={}&hours={hours}&browser={}",
+                        site_id,
+                        url_encode_param(&b.name)
+                    )),
+                })
+                .collect();
+            let os_devices = report
+                .operating_systems
+                .iter()
+                .map(|o| SliceRow {
+                    label: o.name.clone(),
+                    extra: String::new(),
+                    value: o.hits.to_string(),
+                    href: Some(format!(
+                        "/?site={}&hours={hours}&os={}",
+                        site_id,
+                        url_encode_param(&o.name)
+                    )),
+                })
+                .collect();
+            let tables = vec![
+                SliceTable {
+                    title: "Countries".into(),
+                    col_label: "Country".into(),
+                    col_extra: String::new(),
+                    col_val: "Visits".into(),
+                    mono: false,
+                    empty_msg: "No country data in this window.".into(),
+                    rows: countries,
+                },
+                SliceTable {
+                    title: "Cities & regions".into(),
+                    col_label: "Location".into(),
+                    col_extra: String::new(),
+                    col_val: "Visits".into(),
+                    mono: false,
+                    empty_msg: "No city data in this window.".into(),
+                    rows: cities,
+                },
+                SliceTable {
+                    title: "Browsers".into(),
+                    col_label: "Browser".into(),
+                    col_extra: String::new(),
+                    col_val: "Visits".into(),
+                    mono: false,
+                    empty_msg: "No browser data in this window.".into(),
+                    rows: browsers,
+                },
+                SliceTable {
+                    title: "Operating systems".into(),
+                    col_label: "OS".into(),
+                    col_extra: String::new(),
+                    col_val: "Visits".into(),
+                    mono: false,
+                    empty_msg: "No OS data in this window.".into(),
+                    rows: os_devices,
+                },
+            ];
+            (
+                "Visitors",
+                kpis,
+                if is_log_only {
+                    "Hourly log-only visitors"
+                } else {
+                    "Hourly unique visitors"
+                },
+                if is_log_only {
+                    "Log-only visitors"
+                } else {
+                    "Unique visitors"
+                },
+                if is_log_only { "requests" } else { "visits" },
+                if is_log_only { "requests" } else { "human" },
+                if is_log_only { "req" } else { "human" },
+                points,
+                tables,
+            )
+        }
+        "ai-referrals" => {
+            let share_pct = if report.overview.pageviews > 0 {
+                (report.overview.ai_referral_views as f64 / report.overview.pageviews as f64)
+                    * 100.0
+            } else {
+                0.0
+            };
+            let top_engine = ai_ref_slice
+                .by_engine
+                .first()
+                .map(|r| r.label.clone())
+                .unwrap_or_else(|| "—".into());
+            let kpis = vec![
+                SliceKpi {
+                    label: "AI referral views".into(),
+                    value: report.overview.ai_referral_views.to_string(),
+                    val_class: "ai".into(),
+                    sub: "Human clicks from AI search".into(),
+                    delta: prev.and_then(|p| {
+                        format_delta(report.overview.ai_referral_views, p.ai_referral_views)
+                    }),
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "AI-referred visitors".into(),
+                    value: ai_ref_slice.unique_visitors.to_string(),
+                    val_class: String::new(),
+                    sub: "Distinct visitors from AI tools".into(),
+                    delta: None,
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Share of pageviews".into(),
+                    value: format!("{share_pct:.1}%"),
+                    val_class: String::new(),
+                    sub: if is_log_only {
+                        format!("of {} log views", report.overview.pageviews)
+                    } else {
+                        format!("of {} verified pageviews", report.overview.pageviews)
+                    },
+                    delta: None,
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Top AI engine".into(),
+                    value: top_engine,
+                    val_class: String::new(),
+                    sub: format!("{} active sources", ai_ref_slice.by_engine.len()),
+                    delta: None,
+                    tooltip: String::new(),
+                },
+            ];
+            let points: Vec<SinglePoint> = ai_ref_slice
+                .timeseries
+                .iter()
+                .map(|p| SinglePoint {
+                    hour_ts: p.hour_ts,
+                    pageviews: p.value,
+                    ai_crawler_hits: 0,
+                    bot_hits: 0,
+                })
+                .collect();
+            let engines = ai_ref_slice
+                .by_engine
+                .iter()
+                .map(|r| SliceRow {
+                    label: r.label.clone(),
+                    extra: String::new(),
+                    value: r.count.to_string(),
+                    href: None,
+                })
+                .collect();
+            let pages = ai_ref_slice
+                .top_pages
+                .iter()
+                .map(|r| SliceRow {
+                    label: r.label.clone(),
+                    extra: String::new(),
+                    value: r.count.to_string(),
+                    href: Some(format!(
+                        "/?site={}&hours={hours}&page={}",
+                        site_id,
+                        url_encode_param(&r.label)
+                    )),
+                })
+                .collect();
+            let tables = vec![
+                SliceTable {
+                    title: "AI referral engines".into(),
+                    col_label: "Engine".into(),
+                    col_extra: String::new(),
+                    col_val: "Views".into(),
+                    mono: false,
+                    empty_msg: "No AI referral visits in this window yet.".into(),
+                    rows: engines,
+                },
+                SliceTable {
+                    title: "Top landing pages from AI".into(),
+                    col_label: "Path".into(),
+                    col_extra: String::new(),
+                    col_val: "Views".into(),
+                    mono: true,
+                    empty_msg: "No AI-referred landing pages yet.".into(),
+                    rows: pages,
+                },
+            ];
+            (
+                "AI referrals",
+                kpis,
+                "Hourly AI referrals",
+                "AI referrals",
+                "visits",
+                "ai",
+                "ai",
+                points,
+                tables,
+            )
+        }
+        "ai-crawlers" => {
+            let verified_hits: i64 = report.ai_crawlers.iter().map(|c| c.verified_hits).sum();
+            let spoofed_hits: i64 = report.ai_crawlers.iter().map(|c| c.spoofed_hits).sum();
+            let total_hits = report.overview.ai_crawler_hits;
+            let verified_pct = if total_hits > 0 {
+                ((verified_hits as f64 / total_hits as f64) * 100.0).round() as i64
+            } else {
+                0
+            };
+            let kpis = vec![
+                SliceKpi {
+                    label: "AI crawler hits".into(),
+                    value: total_hits.to_string(),
+                    val_class: "ai".into(),
+                    sub: "LLM bots & fetchers".into(),
+                    delta: prev.and_then(|p| {
+                        format_delta(report.overview.ai_crawler_hits, p.ai_crawler_hits)
+                    }),
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Verified official IPs".into(),
+                    value: verified_hits.to_string(),
+                    val_class: String::new(),
+                    sub: format!("{verified_pct}% matched published CIDRs"),
+                    delta: None,
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Spoofed UA hits".into(),
+                    value: spoofed_hits.to_string(),
+                    val_class: String::new(),
+                    sub: "Failed official IP check".into(),
+                    delta: None,
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Active crawlers".into(),
+                    value: report.ai_crawlers.len().to_string(),
+                    val_class: String::new(),
+                    sub: "Distinct AI crawler agents".into(),
+                    delta: None,
+                    tooltip: String::new(),
+                },
+            ];
+            let points: Vec<SinglePoint> = report
+                .timeseries
+                .iter()
+                .map(|p| SinglePoint {
+                    hour_ts: p.hour_ts,
+                    pageviews: p.ai_crawler_hits,
+                    ai_crawler_hits: 0,
+                    bot_hits: 0,
+                })
+                .collect();
+            let crawlers = report
+                .ai_crawlers
+                .iter()
+                .map(|c| {
+                    let badge = if c.verified_hits > 0 && c.spoofed_hits == 0 {
+                        "verified".to_string()
+                    } else if c.spoofed_hits > 0 && c.verified_hits == 0 {
+                        "spoofed".to_string()
+                    } else if c.verified_hits > 0 || c.spoofed_hits > 0 {
+                        format!("{}/{}", c.verified_hits, c.hits)
+                    } else {
+                        "unlisted".to_string()
+                    };
+                    SliceRow {
+                        label: c.bot_name.clone(),
+                        extra: badge,
+                        value: c.hits.to_string(),
+                        href: None,
+                    }
+                })
+                .collect();
+            let paths = ai_crawl_slice
+                .top_paths
+                .iter()
+                .map(|p| SliceRow {
+                    label: p.label.clone(),
+                    extra: String::new(),
+                    value: p.count.to_string(),
+                    href: None,
+                })
+                .collect();
+            let tables = vec![
+                SliceTable {
+                    title: "AI crawlers".into(),
+                    col_label: "Crawler".into(),
+                    col_extra: "IP verify".into(),
+                    col_val: "Hits".into(),
+                    mono: true,
+                    empty_msg: "No AI crawler activity in this window.".into(),
+                    rows: crawlers,
+                },
+                SliceTable {
+                    title: "Most-crawled paths".into(),
+                    col_label: "Path".into(),
+                    col_extra: String::new(),
+                    col_val: "Hits".into(),
+                    mono: true,
+                    empty_msg: "No crawled paths in this window.".into(),
+                    rows: paths,
+                },
+            ];
+            (
+                "AI crawlers",
+                kpis,
+                "Hourly AI crawler hits",
+                "AI crawlers",
+                "visits",
+                "ai",
+                "ai",
+                points,
+                tables,
+            )
+        }
+        _ => {
+            let server_requests = report.overview.server_requests();
+            let kpis = vec![
+                SliceKpi {
+                    label: "Log requests".into(),
+                    value: server_requests.to_string(),
+                    val_class: String::new(),
+                    sub: "Unverified + automated server hits".into(),
+                    delta: prev.and_then(|p| format_delta(server_requests, p.server_requests())),
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Unverified browser-like".into(),
+                    value: report.overview.server_only_views.to_string(),
+                    val_class: String::new(),
+                    sub: "No d.js beacon received".into(),
+                    delta: None,
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "Automated / bots".into(),
+                    value: report.overview.bot_hits.to_string(),
+                    val_class: String::new(),
+                    sub: "Known bots, scanners & datacenters".into(),
+                    delta: None,
+                    tooltip: String::new(),
+                },
+                SliceKpi {
+                    label: "4xx / 5xx errors".into(),
+                    value: format!("{} / {}", req_slice.errors_4xx, req_slice.errors_5xx),
+                    val_class: String::new(),
+                    sub: "Server-log error responses".into(),
+                    delta: None,
+                    tooltip: String::new(),
+                },
+            ];
+            let points: Vec<SinglePoint> = req_slice
+                .timeseries
+                .iter()
+                .map(|p| SinglePoint {
+                    hour_ts: p.hour_ts,
+                    pageviews: p.value,
+                    ai_crawler_hits: 0,
+                    bot_hits: 0,
+                })
+                .collect();
+            let statuses = req_slice
+                .status_buckets
+                .iter()
+                .map(|s| SliceRow {
+                    label: s.label.clone(),
+                    extra: String::new(),
+                    value: s.count.to_string(),
+                    href: None,
+                })
+                .collect();
+            let bots = req_slice
+                .top_bots
+                .iter()
+                .map(|b| SliceRow {
+                    label: b.label.clone(),
+                    extra: String::new(),
+                    value: b.count.to_string(),
+                    href: None,
+                })
+                .collect();
+            let paths = req_slice
+                .top_paths
+                .iter()
+                .map(|p| SliceRow {
+                    label: p.label.clone(),
+                    extra: String::new(),
+                    value: p.count.to_string(),
+                    href: None,
+                })
+                .collect();
+            let tables = vec![
+                SliceTable {
+                    title: "Top requested paths".into(),
+                    col_label: "Path".into(),
+                    col_extra: String::new(),
+                    col_val: "Requests".into(),
+                    mono: true,
+                    empty_msg: "No server-log requests in this window.".into(),
+                    rows: paths,
+                },
+                SliceTable {
+                    title: "Automated & bot agents".into(),
+                    col_label: "Agent".into(),
+                    col_extra: String::new(),
+                    col_val: "Hits".into(),
+                    mono: true,
+                    empty_msg: "No automated bot hits in this window.".into(),
+                    rows: bots,
+                },
+                SliceTable {
+                    title: "HTTP status breakdown".into(),
+                    col_label: "Status".into(),
+                    col_extra: String::new(),
+                    col_val: "Requests".into(),
+                    mono: true,
+                    empty_msg: "No status data in this window.".into(),
+                    rows: statuses,
+                },
+            ];
+            (
+                "Log requests",
+                kpis,
+                "Hourly server-log requests",
+                "Log requests",
+                "requests",
+                "requests",
+                "req",
+                points,
+                tables,
+            )
+        }
+    };
+
+    let timeseries_empty = points.is_empty();
+    let timeseries_json = serde_json::to_string(&points).unwrap_or_else(|_| "[]".into());
+    let tmpl = SliceTemplate {
+        site_id,
+        sites: state.catalog.site_ids(),
+        hours,
+        has_auth: state.has_dashboard_auth(),
+        slice_slug,
+        slice_title: slice_title.to_string(),
+        kpis,
+        chart_heading: chart_heading.to_string(),
+        chart_label: chart_label.to_string(),
+        chart_mode: chart_mode.to_string(),
+        chart_tone: chart_tone.to_string(),
+        chart_swatch: chart_swatch.to_string(),
+        timeseries_empty,
+        timeseries_json,
+        tables,
+        recent_events,
+        recent_page,
+        recent_has_next,
     };
 
     match tmpl.render() {

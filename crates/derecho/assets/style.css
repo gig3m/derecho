@@ -296,6 +296,71 @@ body {
   border-right: 1px solid var(--border);
 }
 
+.kpi-link {
+  display: block;
+  color: inherit;
+  text-decoration: none;
+  transition: background-color 120ms ease;
+}
+
+.kpi-link:hover {
+  background: var(--surface-subtle);
+}
+
+.kpi-link .kpi-arrow {
+  float: right;
+  opacity: 0.35;
+  font-size: 12px;
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+
+.kpi-link:hover .kpi-arrow {
+  opacity: 0.9;
+  transform: translate(1px, -1px);
+}
+
+.kpi-strip.kpi-strip-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.slice-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.slice-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.slice-crumb a {
+  color: var(--text-muted);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.slice-crumb a:hover {
+  color: var(--text);
+}
+
+.slice-crumb .slice-title {
+  color: var(--text);
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .kpi-strip.kpi-strip-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .kpi:last-child {
   border-right: none;
 }
@@ -1199,9 +1264,12 @@ canvas.sparkline {
   .kpi:nth-child(2n) {
     border-right: none;
   }
-  .kpi:last-child {
+  .kpi-strip:not(.kpi-strip-4) .kpi:last-child {
     grid-column: 1 / -1;
     border-right: none;
+    border-bottom: none;
+  }
+  .kpi-strip-4 .kpi:nth-last-child(-n + 2) {
     border-bottom: none;
   }
   .grid-2 {
