@@ -808,6 +808,9 @@ pub fn query_recent_events_page(
     let where_kind = match kind_filter {
         Some("visits") => " AND traffic_kind = 'human' AND source IN ('hybrid', 'js')",
         Some("requests") => " AND source IN ('server', 'pixel')",
+        Some("requests_non_ai") => {
+            " AND source IN ('server', 'pixel') AND traffic_kind != 'ai_crawler'"
+        }
         Some("human") => " AND traffic_kind = 'human'",
         Some("bots") => " AND traffic_kind IN ('bot', 'ai_crawler')",
         Some("bot") => " AND traffic_kind = 'bot'",
@@ -2088,6 +2091,7 @@ pub fn query_requests_slice(
            AND ts >= ?2 AND ts <= ?3
            AND source IN ('server', 'pixel')
            AND traffic_kind != 'ai_crawler'
+           AND NOT (traffic_kind = 'human' AND status >= 500)
          GROUP BY path
          ORDER BY c DESC
          LIMIT ?4",
@@ -2108,6 +2112,7 @@ pub fn query_requests_slice(
            AND ts >= ?2 AND ts <= ?3
            AND source IN ('server', 'pixel')
            AND traffic_kind != 'ai_crawler'
+           AND NOT (traffic_kind = 'human' AND status >= 500)
          GROUP BY hour_ts
          ORDER BY hour_ts ASC",
     )?;

@@ -1935,23 +1935,25 @@ pub async fn handle_slice(
             )?;
         }
 
+        let slice_from = report.overview.from_ts;
+        let slice_to = report.overview.to_ts;
         let visitors_ts = if q_slug == "visitors" {
-            query_visitors_timeseries(&conn, &q_site, from_ts, to_ts, !is_log_only)?
+            query_visitors_timeseries(&conn, &q_site, slice_from, slice_to, !is_log_only)?
         } else {
             Vec::new()
         };
         let ai_ref_slice = if q_slug == "ai-referrals" {
-            query_ai_referrals_slice(&conn, &q_site, from_ts, to_ts, 25, !is_log_only)?
+            query_ai_referrals_slice(&conn, &q_site, slice_from, slice_to, 25, !is_log_only)?
         } else {
             Default::default()
         };
         let ai_crawl_slice = if q_slug == "ai-crawlers" {
-            query_ai_crawlers_slice(&conn, &q_site, from_ts, to_ts, 25)?
+            query_ai_crawlers_slice(&conn, &q_site, slice_from, slice_to, 25)?
         } else {
             Default::default()
         };
         let req_slice = if q_slug == "requests" {
-            query_requests_slice(&conn, &q_site, from_ts, to_ts, 25)?
+            query_requests_slice(&conn, &q_site, slice_from, slice_to, 25)?
         } else {
             Default::default()
         };
@@ -1966,7 +1968,7 @@ pub async fn handle_slice(
             }
             "ai-referrals" => Some("ai_referral"),
             "ai-crawlers" => Some("ai_crawler"),
-            "requests" => Some("requests"),
+            "requests" => Some("requests_non_ai"),
             _ => None,
         };
         let offset = (recent_page - 1) * RECENT_PAGE_SIZE;
@@ -2304,20 +2306,36 @@ pub async fn handle_slice(
                 .geo_locations
                 .iter()
                 .map(|g| {
-                    let lbl = if g.region.is_empty() {
+                    let lbl = if g.city.is_empty() {
+                        if g.region.is_empty() {
+                            g.country.clone()
+                        } else {
+                            format!("{}, {}", g.region, g.country)
+                        }
+                    } else if g.region.is_empty() {
                         format!("{}, {}", g.city, g.country)
                     } else {
                         format!("{}, {}, {}", g.city, g.region, g.country)
+                    };
+                    let href = if g.city.is_empty() {
+                        format!(
+                            "/?site={}&hours={hours}&country={}",
+                            site_id,
+                            url_encode_param(&g.country)
+                        )
+                    } else {
+                        format!(
+                            "/?site={}&hours={hours}&country={}&city={}",
+                            site_id,
+                            url_encode_param(&g.country),
+                            url_encode_param(&g.city)
+                        )
                     };
                     SliceRow {
                         label: lbl,
                         extra: String::new(),
                         value: g.hits.to_string(),
-                        href: Some(format!(
-                            "/?site={}&hours={hours}&city={}",
-                            site_id,
-                            url_encode_param(&g.city)
-                        )),
+                        href: Some(href),
                     }
                 })
                 .collect();

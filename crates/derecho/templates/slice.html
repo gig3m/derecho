@@ -128,7 +128,7 @@
               <tr>
                 <td class="{% if block.mono %}mono{% endif %}">
                   {% if let Some(href) = row.href %}
-                  <a href="{{ href }}" class="row-link">{{ row.label }}</a>
+                  <a href="{{ href }}" class="drill-link">{{ row.label }}</a>
                   {% else %}
                   {{ row.label }}
                   {% endif %}
