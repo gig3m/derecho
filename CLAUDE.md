@@ -4,7 +4,7 @@ Lightweight, single-binary Rust web analytics platform (`agent` / `server` / `st
 
 ## Workspace Layout
 - `crates/derecho-core`: Pure, deterministic domain logic (config, wire types, ephemeral daily-salt visitor hashing, bot/AI classification, Nginx/Caddy JSON log parsing & noise filtering, sliding-window deduplicator, SQLite WAL storage + single-writer batching + queries). Zero network/HTTP server dependencies.
-- `crates/derecho`: Single binary CLI and daemon (`standalone`, `server`, `agent`, `init`, `doctor`, `status`, `query`, `snippet`, `test-hit`), Axum HTTP server, agent log tailer/bounded spool/zstd shipper, embedded `Askama` + `uPlot` dashboard via `rust-embed`.
+- `crates/derecho`: Single binary CLI and daemon (`standalone`, `server`, `agent`, `init`, `doctor`, `status`, `query`, `snippet`, `test-hit`, `upgrade`), Axum HTTP server, agent log tailer/bounded spool/zstd shipper, embedded `Askama` + `uPlot` dashboard via `rust-embed`.
 
 ## Checks
 Run all of these before calling any code change done:

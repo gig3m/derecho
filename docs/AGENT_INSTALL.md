@@ -14,7 +14,7 @@ Best for: one server running Nginx or Caddy where you want logs, first-party `/_
 Install and verify `derecho` in standalone mode on <HOST> for <DOMAIN> (site_id: <SITE_ID>):
 
 1. Install the static binary:
-   curl -fsSL https://raw.githubusercontent.com/gig3m/derecho/main/scripts/install.sh | sh
+   curl -fsSL https://dl.derecho.dev/install.sh | sh
 2. Create `/etc/derecho/derecho.toml` (`chmod 600`) in `standalone` mode:
    - bind `127.0.0.1:8090`, db_path `/var/lib/derecho/derecho.db`, geoip_db_path `/var/lib/derecho/dbip-city-lite.mmdb`, `auto_update_geoip = true`
    - generate a fresh random `admin_token` (`drcho_<48 hex>`) and `agent_tokens` (`drcho_<48 hex>`)
@@ -40,7 +40,7 @@ Best for: one small $4/mo VPS aggregating multiple web servers and static sites.
 Set up a central `derecho` analytics hub on <HUB_HOST> at `https://<HUB_DOMAIN>`:
 
 1. Install the static binary:
-   curl -fsSL https://raw.githubusercontent.com/gig3m/derecho/main/scripts/install.sh | sh
+   curl -fsSL https://dl.derecho.dev/install.sh | sh
 2. Create `/var/lib/derecho` and `/etc/derecho/server.toml` (`chmod 600`):
    - `mode = "server"`, `bind = "127.0.0.1:8090"`, `db_path = "/var/lib/derecho/derecho.db"`
    - `geoip_db_path = "/var/lib/derecho/dbip-city-lite.mmdb"`, `auto_update_geoip = true`
@@ -66,7 +66,7 @@ Install `derecho agent` with first-party `/_d.js` collection on <WEB_HOST> for `
 
 1. Ensure `<SITE_ID>` and `<DOMAIN>` exist in the hub's `/etc/derecho/server.toml` first.
 2. Install the static binary on <WEB_HOST> (`INSTALL_DIR="$HOME/.local/bin"` on Forge or `/usr/local/bin` on root VPS):
-   curl -fsSL https://raw.githubusercontent.com/gig3m/derecho/main/scripts/install.sh | sh
+   curl -fsSL https://dl.derecho.dev/install.sh | sh
 3. Write `agent.toml` (`chmod 600`):
    - `mode = "agent"`, `agent_id = "<AGENT_ID>"`, `hub_url = "https://<HUB_DOMAIN>"`, `token = "<AGENT_TOKEN>"`
    - `geoip_db_path` + `auto_update_geoip = true`
@@ -93,7 +93,7 @@ Install `derecho agent` with first-party `/_d.js` collection on <WEB_HOST> for `
 Install `derecho agent` on <CADDY_HOST> for `<DOMAIN>` (site_id: `<SITE_ID>`), shipping to `https://<HUB_DOMAIN>`:
 
 1. Install the static binary:
-   curl -fsSL https://raw.githubusercontent.com/gig3m/derecho/main/scripts/install.sh | sh
+   curl -fsSL https://dl.derecho.dev/install.sh | sh
 2. Add JSON access logging with built-in rotation to the site's Caddyfile block (`derecho snippet caddy`).
 3. For first-party `/_d.js`, also add the `handle /_d.js` and `handle /_d` reverse_proxy blocks from `derecho snippet caddy-proxy` and set `listen = "127.0.0.1:8091"` in `agent.toml`.
 4. Write `/etc/derecho/agent.toml` (`chmod 600`), run `geoip-update`, validate with `doctor --json`, and start `derecho-agent.service` (`derecho snippet systemd-agent`).

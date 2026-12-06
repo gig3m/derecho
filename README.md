@@ -75,7 +75,7 @@ Paste one of the copy-ready prompts in **[docs/AGENT_INSTALL.md](docs/AGENT_INST
 ### Option B — Manual CLI (Standalone on One VPS)
 ```bash
 # 1. Install the static Linux x86_64 musl or macOS arm64 binary (SHA-256 verified)
-curl -fsSL https://raw.githubusercontent.com/gig3m/derecho/main/scripts/install.sh | sh
+curl -fsSL https://dl.derecho.dev/install.sh | sh
 
 # 2. Generate config with fresh random tokens
 derecho init --mode standalone
