@@ -486,6 +486,7 @@ pub fn query_overview(
                AND traffic_kind = 'human'
                AND event_name IS NULL
                AND status < 500
+               AND NOT (status >= 300 AND status != 304 AND source IN ('server', 'pixel'))
                AND ts >= ?2 AND ts <= ?3",
             params![site_id, from_hour, to_ts],
             |r| r.get(0),
@@ -997,7 +998,11 @@ pub fn query_live_visitors(
     conn.query_row(
         "SELECT COUNT(DISTINCT visitor_hash)
          FROM raw_events
-         WHERE site_id = ?1 AND traffic_kind = 'human' AND status < 500 AND ts >= ?2",
+         WHERE site_id = ?1
+           AND traffic_kind = 'human'
+           AND status < 500
+           AND NOT (status >= 300 AND status != 304 AND source IN ('server', 'pixel'))
+           AND ts >= ?2",
         params![site_id, since_ts],
         |r| r.get(0),
     )
@@ -1050,6 +1055,12 @@ pub fn is_5xx_spike(errors_5xx: i64, total_requests: i64) -> bool {
     errors_5xx >= 5 && total_requests > 0 && (errors_5xx * 100 / total_requests) >= 2
 }
 
+/// Shared predicate matching `writer.rs`: excludes server/pixel 3xx redirects (except 304
+/// Not Modified, which represents a valid cached page load on logs-only sites) and 4xx probes
+/// from human pageview/visitor/session queries while preserving them in `raw_events`.
+const RAW_HUMAN_STATUS_SQL: &str =
+    "AND status < 500 AND NOT (status >= 300 AND status != 304 AND source IN ('server', 'pixel'))";
+
 const RAW_FILTER_SQL: &str = "
            AND (:page IS NULL OR path = :page)
            AND (:referrer IS NULL OR (:referrer = '(direct)' AND referrer_host IS NULL) OR referrer_host = :referrer)
@@ -1068,6 +1079,7 @@ const SESSION_FILTER_SQL: &str = "
                WHERE r.site_id = sessions.site_id
                  AND r.visitor_hash = sessions.visitor_hash
                  AND r.traffic_kind = 'human' AND r.event_name IS NULL AND r.status < 500
+                 AND NOT (r.status >= 300 AND r.status != 304 AND r.source IN ('server', 'pixel'))
                  AND r.ts >= sessions.started_ts AND r.ts <= sessions.last_ts
                  AND r.path = :page
            ))
@@ -1343,7 +1355,8 @@ pub fn query_site_report_filtered(
                     COUNT(DISTINCT visitor_hash),
                     COALESCE(SUM(CASE WHEN ai_referral IS NOT NULL AND ai_referral != '' THEN 1 ELSE 0 END), 0)
                  FROM raw_events
-                 WHERE site_id = :site_id AND traffic_kind = 'human' AND event_name IS NULL AND status < 500
+                 WHERE site_id = :site_id AND traffic_kind = 'human' AND event_name IS NULL
+                   {RAW_HUMAN_STATUS_SQL}
                    AND ts >= :from_ts AND ts <= :to_ts
                    {RAW_FILTER_SQL}"
             );
@@ -1409,7 +1422,8 @@ pub fn query_site_report_filtered(
         let ts_sql = format!(
             "SELECT (ts - (ts % 3600)) AS hr, COUNT(*)
              FROM raw_events
-             WHERE site_id = :site_id AND traffic_kind = 'human' AND event_name IS NULL AND status < 500
+             WHERE site_id = :site_id AND traffic_kind = 'human' AND event_name IS NULL
+               {RAW_HUMAN_STATUS_SQL}
                AND ts >= :from_ts AND ts <= :to_ts
                {RAW_FILTER_SQL}
              GROUP BY hr
@@ -1451,7 +1465,8 @@ pub fn query_site_report_filtered(
                 COALESCE(SUM(CASE WHEN source IN ('server', 'pixel') THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN source = 'js' THEN 1 ELSE 0 END), 0)
          FROM raw_events
-         WHERE site_id = :site_id AND traffic_kind = 'human' AND event_name IS NULL AND status < 500
+         WHERE site_id = :site_id AND traffic_kind = 'human' AND event_name IS NULL
+           {RAW_HUMAN_STATUS_SQL}
            AND ts >= :from_ts AND ts <= :to_ts
            {RAW_FILTER_SQL}
          GROUP BY path
@@ -1817,7 +1832,7 @@ pub fn query_funnels(
          WHERE site_id = :site_id
            AND ts >= :from_ts AND ts <= :to_ts
            AND traffic_kind = 'human'
-           AND status < 400
+           {RAW_HUMAN_STATUS_SQL}
            {RAW_FILTER_SQL}
          ORDER BY visitor_hash ASC, ts ASC, (event_name IS NOT NULL) ASC, id ASC"
     );

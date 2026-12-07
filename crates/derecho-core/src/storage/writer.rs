@@ -540,11 +540,13 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
             match ev.traffic_kind {
                 TrafficKind::Human
                     if ev.status >= 500
-                        || (ev.status >= 400
+                        || ((ev.status >= 400
+                            || ((300..400).contains(&ev.status) && ev.status != 304))
                             && matches!(ev.source, EventSource::Server | EventSource::Pixel)) =>
                 {
-                    // Human 5xx errors and unverified server-only 4xx probes (e.g. /wp-login.php,
-                    // /.git/config) are persisted in `raw_events` so the 404s tab and 5xx spike
+                    // Human 5xx errors and unverified server-only 3xx redirects (excluding 304
+                    // Not Modified) / 4xx probes (e.g. /docs -> /docs/, /wp-login.php) are
+                    // persisted in `raw_events` so the 404s tab, status breakdown, and 5xx spike
                     // alerting can see them, without inflating pageviews, visitors, or sessions.
                 }
                 TrafficKind::Human => {

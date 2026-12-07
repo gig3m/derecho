@@ -489,15 +489,18 @@ mod tests {
 
         let js_view = make_ev("/pricing", 200, EventSource::Js, [1u8; 16]);
         let srv_unverified = make_ev("/unverified", 200, EventSource::Server, [2u8; 16]);
+        let srv_redirect = make_ev("/pricing.html", 307, EventSource::Server, [1u8; 16]);
         let wp_probe = make_ev("/wp-login.php", 404, EventSource::Server, [3u8; 16]);
         let mut custom_ev = make_ev("/pricing", 200, EventSource::Js, [1u8; 16]);
         custom_ev.event_name = Some("contact_submitted".into());
 
-        assert!(
-            store
-                .writer()
-                .try_send_events(vec![js_view, srv_unverified, wp_probe, custom_ev])
-        );
+        assert!(store.writer().try_send_events(vec![
+            js_view,
+            srv_unverified,
+            srv_redirect,
+            wp_probe,
+            custom_ev
+        ]));
         store.writer().flush_blocking();
 
         store
@@ -521,6 +524,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(auto.overview.pageviews, 1);
+        assert_eq!(auto.sessions.pages_per_visit, 1.0);
+        // Even with verified_only=false, server 307 redirect and 404 probe are excluded from
+        // human pageviews (only js_view + srv_unverified = 2), while Requests slice still sees 3xx.
+        let unverified_report = query::query_site_report_filtered(
+            &conn,
+            "s1",
+            ts - 3600,
+            ts + 3600,
+            10,
+            &query::ReportFilter {
+                country: Some("US".into()),
+                verified_only: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unverified_report.overview.pageviews, 2);
+        let req_slice = query::query_requests_slice(&conn, "s1", ts - 3600, ts + 3600, 10).unwrap();
+        assert!(
+            req_slice
+                .status_buckets
+                .iter()
+                .any(|b| b.label == "3xx" && b.count == 1)
+        );
         assert_eq!(auto.error_pages.len(), 1);
         assert_eq!(auto.error_pages[0].path, "/wp-login.php");
         assert_eq!(auto.goals.len(), 1);

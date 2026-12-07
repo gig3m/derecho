@@ -51,6 +51,8 @@ impl SlidingDeduplicator {
             || ev.traffic_kind != TrafficKind::Human
             || ev.event_name.is_some()
             || ev.status >= 500
+            || (matches!(ev.source, EventSource::Server)
+                && (ev.status >= 400 || ((300..400).contains(&ev.status) && ev.status != 304)))
             || matches!(ev.source, EventSource::Hybrid | EventSource::Pixel)
         {
             return Some(ev);
