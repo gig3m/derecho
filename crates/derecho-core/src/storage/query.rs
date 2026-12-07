@@ -1042,7 +1042,8 @@ pub fn query_error_pages(
             ":device": filter.device.as_deref(),
             ":utm_source": filter.utm_source.as_deref(),
             ":utm_campaign": filter.utm_campaign.as_deref(),
-            ":verified_only": filter.verified_only as i64,
+            // 404 probes are server-observed HTTP status errors; don't hide them under verified_only.
+            ":verified_only": 0i64,
             ":limit": limit as i64,
         },
         |r| {
@@ -1632,6 +1633,36 @@ pub fn query_site_report_filtered(
         goals: vec![],
         agents: query_agents_for_site(conn, site_id)?,
     })
+}
+
+/// Canonical site report entry point shared by OSS and Cloud:
+/// automatically enables `verified_only` when browser beacon data exists in `[from_ts, to_ts]`
+/// (falling back to all views for logs-only sites) and evaluates configured goals under the
+/// same effective filter so both surfaces stay 1-for-1 identical.
+pub fn query_site_report_auto(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    limit: usize,
+    filter: &ReportFilter,
+    goals: &[GoalConfig],
+) -> rusqlite::Result<SiteReport> {
+    let mut effective = filter.clone();
+    effective.verified_only = site_has_browser_data(conn, site_id, from_ts, to_ts)?;
+    let mut report = query_site_report_filtered(conn, site_id, from_ts, to_ts, limit, &effective)?;
+    if !goals.is_empty() {
+        report.goals = query_goals(
+            conn,
+            site_id,
+            goals,
+            from_ts,
+            to_ts,
+            &effective,
+            report.overview.unique_visitors,
+        )?;
+    }
+    Ok(report)
 }
 
 /// Agent heartbeat row enriched with the list of site IDs the agent has reported for.

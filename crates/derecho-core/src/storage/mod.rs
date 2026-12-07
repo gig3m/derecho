@@ -373,4 +373,108 @@ mod tests {
         assert_eq!(breport.overview.pageviews, 1);
         assert_eq!(breport.overview.ai_crawler_hits, 1);
     }
+
+    #[test]
+    fn server_404_probes_excluded_and_filtered_report_preserves_geo_and_goals() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(WriterConfig {
+            db_path: dir.path().join("invariants.db"),
+            flush_interval_ms: 50,
+            flush_batch_size: 100,
+            dedup_window_secs: 10,
+            retention_days: 90,
+            rollup_retention_days: None,
+        })
+        .unwrap();
+        let ts = chrono::Utc::now().timestamp();
+
+        let make_ev = |path: &str, status: u16, source: EventSource, vh: [u8; 16]| IngestEvent {
+            site_id: "s1".into(),
+            ts,
+            visitor_hash: vh,
+            path: path.into(),
+            status,
+            bytes: 512,
+            referrer_host: Some("news.ycombinator.com".into()),
+            traffic_kind: TrafficKind::Human,
+            bot_name: None,
+            bot_verified: None,
+            ai_referral: None,
+            country: Some("US".into()),
+            region: Some("TN".into()),
+            city: Some("Gallatin".into()),
+            browser: Some("Chrome".into()),
+            os: Some("Linux".into()),
+            device: Some("desktop".into()),
+            utm_source: Some("newsletter".into()),
+            utm_medium: Some("email".into()),
+            utm_campaign: Some("launch".into()),
+            asn: None,
+            viewport: Some("1920x1080".into()),
+            source,
+            event_name: None,
+        };
+
+        let js_view = make_ev("/pricing", 200, EventSource::Js, [1u8; 16]);
+        let srv_unverified = make_ev("/unverified", 200, EventSource::Server, [2u8; 16]);
+        let wp_probe = make_ev("/wp-login.php", 404, EventSource::Server, [3u8; 16]);
+        let mut custom_ev = make_ev("/pricing", 200, EventSource::Js, [1u8; 16]);
+        custom_ev.event_name = Some("contact_submitted".into());
+
+        assert!(
+            store
+                .writer()
+                .try_send_events(vec![js_view, srv_unverified, wp_probe, custom_ev])
+        );
+        store.writer().flush_blocking();
+
+        store
+            .upsert_site_goal("s1", "Contact", Some("contact_submitted"), None)
+            .unwrap();
+        let goals = store.list_site_goals("s1").unwrap();
+        assert_eq!(goals.len(), 1);
+
+        let conn = store.read_conn().unwrap();
+        // Auto report on a hybrid/JS site counts ONLY browser-verified views (1),
+        // excludes both the unverified server 200 and the 404 scanner probe,
+        // and still exposes the 404 probe in `error_pages`.
+        let auto = query::query_site_report_auto(
+            &conn,
+            "s1",
+            ts - 3600,
+            ts + 3600,
+            10,
+            &query::ReportFilter::default(),
+            &goals,
+        )
+        .unwrap();
+        assert_eq!(auto.overview.pageviews, 1);
+        assert_eq!(auto.error_pages.len(), 1);
+        assert_eq!(auto.error_pages[0].path, "/wp-login.php");
+        assert_eq!(auto.goals.len(), 1);
+        assert_eq!(auto.goals[0].conversions, 1);
+
+        // Filtered report with country + utm_source preserves geo, geo_locations, campaigns, and goals.
+        let filtered = query::query_site_report_auto(
+            &conn,
+            "s1",
+            ts - 3600,
+            ts + 3600,
+            10,
+            &query::ReportFilter {
+                country: Some("US".into()),
+                utm_source: Some("newsletter".into()),
+                ..Default::default()
+            },
+            &goals,
+        )
+        .unwrap();
+        assert_eq!(filtered.overview.pageviews, 1);
+        assert_eq!(filtered.geo.len(), 1);
+        assert_eq!(filtered.geo[0].country, "US");
+        assert_eq!(filtered.geo_locations.len(), 1);
+        assert_eq!(filtered.campaigns.len(), 1);
+        assert_eq!(filtered.goals.len(), 1);
+        assert_eq!(filtered.goals[0].conversions, 1);
+    }
 }
