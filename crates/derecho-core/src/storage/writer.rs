@@ -50,8 +50,9 @@ impl WriterHandle {
         }
         let conn = Connection::open(&cfg.db_path)?;
         apply_migrations(&conn)?;
+        tighten_db_permissions(&cfg.db_path);
 
-        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(8192);
+        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(256);
         let join = thread::Builder::new()
             .name("derecho-writer".to_string())
             .spawn(move || run_writer_loop(conn, rx, cfg))
@@ -332,6 +333,27 @@ fn prune_old_raw_events(conn: &Connection, retention_days: u32) -> rusqlite::Res
     }
     Ok(deleted)
 }
+
+#[cfg(unix)]
+fn tighten_db_permissions(db_path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if db_path.as_os_str() == ":memory:" {
+        return;
+    }
+    let mode = std::fs::Permissions::from_mode(0o600);
+    let _ = std::fs::set_permissions(db_path, mode.clone());
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = std::path::PathBuf::from(sidecar);
+        if sidecar_path.exists() {
+            let _ = std::fs::set_permissions(&sidecar_path, mode.clone());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_db_permissions(_db_path: &std::path::Path) {}
 
 fn flush_batch(conn: &mut Connection, buf: &mut Vec<IngestEvent>, max_retry_buf: usize) {
     if buf.is_empty() {

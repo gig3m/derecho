@@ -234,6 +234,10 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 );
 "#;
 
+const V9_SCHEMA: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_raw_events_ts ON raw_events(ts);
+"#;
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (2, V2_SCHEMA),
     (3, V3_SCHEMA),
@@ -242,6 +246,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (6, V6_SCHEMA),
     (7, V7_SCHEMA),
     (8, V8_SCHEMA),
+    (9, V9_SCHEMA),
 ];
 
 pub fn apply_migrations(conn: &Connection) -> rusqlite::Result<()> {

@@ -56,9 +56,11 @@ static OPENAI_RANGES: LazyLock<BotRangeSet> = LazyLock::new(|| {
     ])
 });
 
-// Published Anthropic crawler ranges (https://docs.anthropic.com/en/api/ip-addresses)
+// Published Anthropic IP ranges (https://docs.anthropic.com/en/api/ip-addresses).
+// Note: ClaudeBot also crawls from cloud provider space, so non-matching IPs return `None`
+// (unverifiable) rather than `Some(false)` (spoofed).
 static ANTHROPIC_RANGES: LazyLock<BotRangeSet> =
-    LazyLock::new(|| BotRangeSet::from_cidrs(&["160.79.104.0/23", "2607:6bc0::/48"]));
+    LazyLock::new(|| BotRangeSet::from_cidrs(&["160.79.104.0/21", "2607:6bc0::/48"]));
 
 // Published Perplexity crawler ranges (https://www.perplexity.ai/perplexitybot.json)
 static PERPLEXITY_RANGES: LazyLock<BotRangeSet> = LazyLock::new(|| {
@@ -172,7 +174,7 @@ fn static_contains(bot_name: &str, ip: IpAddr) -> Option<bool> {
     match bot_name {
         "GPTBot" | "OAI-SearchBot" | "ChatGPT-User" => Some(OPENAI_RANGES.contains(ip)),
         "ClaudeBot" | "Claude-User" | "Claude-SearchBot" | "Claude-Web" | "anthropic-ai" => {
-            Some(ANTHROPIC_RANGES.contains(ip))
+            ANTHROPIC_RANGES.contains(ip).then_some(true)
         }
         "PerplexityBot" | "Perplexity-User" => Some(PERPLEXITY_RANGES.contains(ip)),
         _ => None,
@@ -189,10 +191,7 @@ mod tests {
             verify_ai_crawler_ip("ClaudeBot", "160.79.104.12"),
             Some(true)
         );
-        assert_eq!(
-            verify_ai_crawler_ip("ClaudeBot", "203.0.113.5"),
-            Some(false)
-        );
+        assert_eq!(verify_ai_crawler_ip("ClaudeBot", "203.0.113.5"), None);
         assert_eq!(verify_ai_crawler_ip("GPTBot", "20.171.206.42"), Some(true));
         assert_eq!(verify_ai_crawler_ip("GPTBot", "198.51.100.7"), Some(false));
         assert_eq!(verify_ai_crawler_ip("CCBot", "198.51.100.7"), None);

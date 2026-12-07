@@ -26,7 +26,8 @@ const TRANSPARENT_GIF: &[u8] = &[
 
 fn authorize_agent(state: &AppState, headers: &HeaderMap) -> bool {
     if state.config.server.agent_tokens.is_empty() {
-        return true;
+        // Only allow unauthenticated agent ingest in explicit auth-disabled local dev.
+        return !state.has_dashboard_auth();
     }
     let Some(auth) = headers
         .get(header::AUTHORIZATION)
@@ -37,7 +38,48 @@ fn authorize_agent(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(token) = auth.strip_prefix("Bearer ") else {
         return false;
     };
-    state.config.server.agent_tokens.iter().any(|t| t == token)
+    state
+        .config
+        .server
+        .agent_tokens
+        .iter()
+        .any(|t| derecho_core::auth::constant_time_eq(t.as_bytes(), token.as_bytes()))
+}
+
+const MAX_BATCH_EVENTS: usize = 5_000;
+const MAX_PATH_BYTES: usize = 2048;
+const MAX_FIELD_BYTES: usize = 256;
+
+fn truncate_str(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut end = max_bytes;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
+fn sanitize_batch_event(ev: &mut derecho_core::wire::IngestEvent) {
+    truncate_str(&mut ev.path, MAX_PATH_BYTES);
+    if let Some(ref mut s) = ev.referrer_host {
+        truncate_str(s, MAX_FIELD_BYTES);
+    }
+    if let Some(ref mut s) = ev.event_name {
+        truncate_str(s, MAX_FIELD_BYTES);
+    }
+    if let Some(ref mut s) = ev.bot_name {
+        truncate_str(s, MAX_FIELD_BYTES);
+    }
+    if let Some(ref mut s) = ev.utm_source {
+        truncate_str(s, MAX_FIELD_BYTES);
+    }
+    if let Some(ref mut s) = ev.utm_medium {
+        truncate_str(s, MAX_FIELD_BYTES);
+    }
+    if let Some(ref mut s) = ev.utm_campaign {
+        truncate_str(s, MAX_FIELD_BYTES);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,10 +190,21 @@ pub async fn handle_batch(
 
     // Drop events for unconfigured site IDs so rogue/misconfigured agents cannot pollute storage.
     let total_in = payload.events.len();
+    if total_in > MAX_BATCH_EVENTS {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("batch exceeds max {MAX_BATCH_EVENTS} events"),
+        )
+            .into_response();
+    }
     let valid_events: Vec<_> = payload
         .events
         .into_iter()
         .filter(|ev| state.catalog.has_site(&ev.site_id))
+        .map(|mut ev| {
+            sanitize_batch_event(&mut ev);
+            ev
+        })
         .collect();
     let rejected_sites = total_in - valid_events.len();
     if rejected_sites > 0 {

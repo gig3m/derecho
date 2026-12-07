@@ -7,7 +7,7 @@
 <p align="center"><strong>Complete analytics that live beside your site.</strong></p>
 
 <p align="center">
-  One <strong>~7.8 MB</strong> static Rust binary. <strong>~6 MiB of live RAM.</strong> No extra VPS, no ClickHouse, no Postgres, no Docker Compose stack.<br />
+  One <strong>~8.5 MB</strong> static Rust binary. <strong>~8–10 MiB of live RAM.</strong> No extra VPS, no ClickHouse, no Postgres, no Docker Compose stack.<br />
   Installed by your coding agent in 60 seconds, operated Day-2 over a built-in <strong>14-tool read-write MCP server</strong> with zero SSH.
 </p>
 

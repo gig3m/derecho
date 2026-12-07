@@ -98,6 +98,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 StateDirectory=derecho
+StateDirectoryMode=0700
+UMask=0077
 WorkingDirectory=/var/lib/derecho
 ExecStart=/usr/local/bin/derecho --config /etc/derecho/server.toml server
 Restart=on-failure
@@ -121,6 +123,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 StateDirectory=derecho
+StateDirectoryMode=0700
+UMask=0077
 WorkingDirectory=/var/lib/derecho
 ExecStart=/usr/local/bin/derecho --config /etc/derecho/agent.toml agent
 Restart=on-failure
