@@ -139,7 +139,7 @@ WantedBy=multi-user.target"#
         }
         "script" => {
             println!(
-                r#"<!-- Option 1: First-party (recommended, ad-blocker proof; pair with nginx-proxy or caddy-proxy) -->
+                r#"<!-- Option 1: First-party (recommended, ad-blocker proof; pair with nginx-proxy, caddy-proxy, or @derecho/edge) -->
 <script defer src="/_d.js" data-site="default"></script>
 
 <!-- Option 2: Hub-hosted (zero proxy changes; replace host & data-site) -->
@@ -147,8 +147,60 @@ WantedBy=multi-user.target"#
             );
             Ok(())
         }
+        "cloudflare-worker" => {
+            println!(
+                r#"// worker/index.js (Cloudflare Worker with Static Assets)
+// wrangler.jsonc: set main = "worker/index.js", assets.binding = "ASSETS",
+// assets.run_worker_first = ["/", "/docs/*", "/llms.txt", "/_d.js", "/_d"],
+// vars = {{ DERECHO_HUB_URL, DERECHO_SITE_ID }}, and secret DERECHO_AGENT_TOKEN.
+import {{ createCloudflareWorkerHandler }} from "@derecho/edge/cloudflare-worker";
+
+export default createCloudflareWorkerHandler();"#
+            );
+            Ok(())
+        }
+        "cloudflare-pages" => {
+            println!(
+                r#"// functions/_middleware.js (Cloudflare Pages)
+// Set DERECHO_HUB_URL, DERECHO_SITE_ID, and secret DERECHO_AGENT_TOKEN in Pages Settings.
+import {{ createCloudflarePagesMiddleware }} from "@derecho/edge/cloudflare-pages";
+
+export const onRequest = createCloudflarePagesMiddleware();"#
+            );
+            Ok(())
+        }
+        "vercel-middleware" => {
+            println!(
+                r#"// middleware.ts (Vercel Edge Middleware — Next.js, Astro, SvelteKit, static)
+// Set DERECHO_HUB_URL, DERECHO_SITE_ID, and DERECHO_AGENT_TOKEN in Vercel env vars.
+import {{ waitUntil }} from "@vercel/functions";
+import {{ createVercelMiddleware }} from "@derecho/edge/vercel";
+
+export default createVercelMiddleware({{ waitUntil }});
+
+export const config = {{
+  matcher: ["/", "/((?!_next/static|_next/image|favicon\\.ico|.*\\.(?:css|js|svg|png|jpe?g|webp|woff2?)$).*)"],
+}};"#
+            );
+            Ok(())
+        }
+        "netlify-edge" => {
+            println!(
+                r#"// netlify/edge-functions/derecho.ts (Netlify Edge Functions)
+// Set DERECHO_HUB_URL, DERECHO_SITE_ID, and DERECHO_AGENT_TOKEN in Netlify env vars.
+import {{ createNetlifyEdgeHandler }} from "@derecho/edge/netlify";
+
+export default createNetlifyEdgeHandler();
+
+export const config = {{
+  path: "/*",
+  excludedPath: ["/*.css", "/*.js", "/*.svg", "/*.png", "/*.jpg", "/*.webp", "/*.woff2", "/favicon.ico"],
+}};"#
+            );
+            Ok(())
+        }
         other => anyhow::bail!(
-            "unknown snippet target '{other}' (expected: nginx, nginx-proxy, caddy, caddy-proxy, logrotate, systemd-server, systemd-agent, script)"
+            "unknown snippet target '{other}' (expected: nginx, nginx-proxy, caddy, caddy-proxy, logrotate, systemd-server, systemd-agent, script, cloudflare-worker, cloudflare-pages, vercel-middleware, netlify-edge)"
         ),
     }
 }

@@ -1,0 +1,573 @@
+/**
+ * @derecho/edge — Zero-dependency Web-Standards edge telemetry core.
+ *
+ * Parity source of truth:
+ * - Visitor hash: crates/derecho-core/src/hash.rs (compute_visitor_hash)
+ * - Classifier:   crates/derecho-core/src/classify.rs (AI_CRAWLERS, KNOWN_BOTS, AI_REFERRAL_DOMAINS)
+ */
+
+export const EDGE_VERSION = "0.1.0";
+
+const FALLBACK_D_JS =
+  '(()=>{const d=document,l=location,h=history,s=d.currentScript,site=(s&&s.dataset.site)||"default",ep=(s&&s.dataset.ep)||(s&&s.src?s.src.replace(/\\.js([?#].*)?$/,""):"");window.derecho=()=>{};if(!ep||/^(localhost|127\\.0\\.0\\.1|\\[::1\\])$/.test(l.hostname))return;try{if(localStorage.getItem("derecho_ignore")==="true")return}catch(_){}let last="",first=1;function send(ev){const p=l.pathname+l.search;if(!ev&&p===last)return;if(!ev)last=p;const r=first?(d.referrer||""):"";if(!ev)first=0;const body=JSON.stringify({s:site,p,r,w:screen.width+"x"+screen.height,e:ev||undefined});fetch(ep,{method:"POST",body,headers:{"content-type":"text/plain"},keepalive:true,credentials:"omit"}).catch(()=>{})}const ps=h.pushState;if(ps){h.pushState=function(){ps.apply(this,arguments);send()}}addEventListener("popstate",()=>send());window.derecho=send;send()})();';
+
+export const STATIC_EXT_RE =
+  /\.(?:css|js|mjs|map|svg|png|jpe?g|webp|gif|ico|avif|woff2?|ttf|eot|otf|mp4|webm|ogg|mp3|pdf|zip|gz|tar|wasm)$/i;
+
+export const AI_CRAWLERS = [
+  ["oai-searchbot", "OAI-SearchBot"],
+  ["chatgpt-user", "ChatGPT-User"],
+  ["gptbot", "GPTBot"],
+  ["claude-searchbot", "Claude-SearchBot"],
+  ["claude-user", "Claude-User"],
+  ["claudebot", "ClaudeBot"],
+  ["claude-web", "Claude-Web"],
+  ["anthropic-ai", "anthropic-ai"],
+  ["perplexity-user", "Perplexity-User"],
+  ["perplexitybot", "PerplexityBot"],
+  ["google-extended", "Google-Extended"],
+  ["googleother", "GoogleOther"],
+  ["applebot-extended", "Applebot-Extended"],
+  ["meta-externalagent", "Meta-ExternalAgent"],
+  ["meta-externalfetcher", "Meta-ExternalFetcher"],
+  ["bytespider", "Bytespider"],
+  ["ccbot", "CCBot"],
+  ["amazonbot", "Amazonbot"],
+  ["cohere-ai", "cohere-ai"],
+  ["diffbot", "Diffbot"],
+  ["youbot", "YouBot"],
+  ["duckassistbot", "DuckAssistBot"],
+  ["mistralai-user", "MistralAI-User"],
+];
+
+export const KNOWN_BOTS = [
+  ["googlebot", "Googlebot"],
+  ["bingbot", "Bingbot"],
+  ["duckduckbot", "DuckDuckBot"],
+  ["applebot", "Applebot"],
+  ["yandexbot", "YandexBot"],
+  ["baiduspider", "Baiduspider"],
+  ["ahrefsbot", "AhrefsBot"],
+  ["semrushbot", "SemrushBot"],
+  ["mj12bot", "MJ12bot"],
+  ["gatus/", "Gatus"],
+  ["uptime-kuma", "Uptime-Kuma"],
+  ["uptimerobot", "UptimeRobot"],
+  ["betterstack", "BetterStack"],
+  ["ohdear", "OhDear"],
+  ["statuscake", "StatusCake"],
+  ["checkly", "Checkly"],
+  ["site24x7", "Site24x7"],
+  ["datadog", "Datadog"],
+  ["blackbox exporter", "BlackboxExporter"],
+  ["kube-probe", "kube-probe"],
+  ["hetrixtools", "HetrixTools"],
+  ["freshping", "Freshping"],
+  ["pingdom", "Pingdom"],
+  ["facebookexternalhit", "FacebookBot"],
+  ["twitterbot", "Twitterbot"],
+  ["linkedinbot", "LinkedInBot"],
+  ["slackbot", "Slackbot"],
+  ["discordbot", "Discordbot"],
+  ["whatsapp/", "WhatsApp"],
+  ["telegrambot", "TelegramBot"],
+  ["headlesschrome", "HeadlessChrome"],
+  ["playwright", "Playwright"],
+  ["puppeteer", "Puppeteer"],
+  ["phantomjs", "PhantomJS"],
+  ["selenium", "Selenium"],
+  ["curl/", "curl"],
+  ["wget/", "wget"],
+  ["httpie/", "HTTPie"],
+  ["python-requests", "python-requests"],
+  ["python-urllib", "python-urllib"],
+  ["aiohttp/", "aiohttp"],
+  ["httpx/", "httpx"],
+  ["scrapy/", "Scrapy"],
+  ["go-http-client", "Go-http-client"],
+  ["node-fetch", "node-fetch"],
+  ["undici", "undici"],
+  ["axios/", "axios"],
+  ["okhttp/", "okhttp"],
+  ["reqwest/", "reqwest"],
+  ["guzzlehttp", "GuzzleHttp"],
+  ["faraday", "Faraday"],
+  ["libwww-perl", "libwww-perl"],
+  ["java/", "Java"],
+  ["zgrab", "ZGrab"],
+  ["censys", "Censys"],
+  ["shodan", "Shodan"],
+  ["masscan", "Masscan"],
+  ["nuclei", "Nuclei"],
+  ["nmap", "Nmap"],
+];
+
+export const AI_REFERRAL_DOMAINS = [
+  ["chatgpt.com", "ChatGPT"],
+  ["chat.openai.com", "ChatGPT"],
+  ["perplexity.ai", "Perplexity"],
+  ["claude.ai", "Claude"],
+  ["gemini.google.com", "Gemini"],
+  ["copilot.microsoft.com", "Copilot"],
+  ["grok.com", "Grok"],
+  ["x.ai", "Grok"],
+  ["you.com", "You.com"],
+  ["kagi.com", "Kagi"],
+  ["phind.com", "Phind"],
+];
+
+const AI_UTM_ALIASES = new Map([
+  ["chatgpt", "ChatGPT"],
+  ["openai", "ChatGPT"],
+  ["perplexity", "Perplexity"],
+  ["claude", "Claude"],
+  ["anthropic", "Claude"],
+  ["gemini", "Gemini"],
+  ["copilot", "Copilot"],
+  ["grok", "Grok"],
+  ["kagi", "Kagi"],
+  ["phind", "Phind"],
+]);
+
+const textEncoder = new TextEncoder();
+const saltCache = new Map();
+
+export function utcDay(tsSec) {
+  const d = new Date(tsSec * 1000);
+  return d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
+}
+
+function hexToBytes(hex) {
+  const clean = (hex || "").trim();
+  if (clean.length % 2 !== 0) return null;
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    const b = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    if (Number.isNaN(b)) return null;
+    out[i] = b;
+  }
+  return out;
+}
+
+function bytesToHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function canonicalizeIp(ip) {
+  const trimmed = (ip || "").trim();
+  const mapped = trimmed.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  return mapped ? mapped[1] : trimmed;
+}
+
+export async function computeVisitorHash(saltBytes, siteId, ip, userAgent) {
+  const siteBytes = textEncoder.encode(siteId);
+  const ipBytes = textEncoder.encode(canonicalizeIp(ip));
+  const uaBytes = textEncoder.encode(userAgent || "");
+
+  const buf = new Uint8Array(
+    saltBytes.length + 1 + siteBytes.length + 1 + ipBytes.length + 1 + uaBytes.length
+  );
+  let o = 0;
+  buf.set(saltBytes, o);
+  o += saltBytes.length;
+  buf[o++] = 0;
+  buf.set(siteBytes, o);
+  o += siteBytes.length;
+  buf[o++] = 0;
+  buf.set(ipBytes, o);
+  o += ipBytes.length;
+  buf[o++] = 0;
+  buf.set(uaBytes, o);
+
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+  return bytesToHex(digest.subarray(0, 16));
+}
+
+async function getDailySalt(hubUrl, token, siteId, day) {
+  const key = `${hubUrl}:${siteId}:${day}`;
+  const cached = saltCache.get(key);
+  if (cached) return cached;
+
+  const url = `${hubUrl.replace(/\/+$/, "")}/ingest/v1/salt?site_id=${encodeURIComponent(siteId)}`;
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) return null;
+  const data = await res.json();
+
+  if (saltCache.size > 32) saltCache.clear();
+  if (data.day && data.salt_hex) {
+    const bytes = hexToBytes(data.salt_hex);
+    if (bytes && bytes.length === 32) saltCache.set(`${hubUrl}:${siteId}:${data.day}`, bytes);
+  }
+  if (data.next_day && data.next_salt_hex) {
+    const nextBytes = hexToBytes(data.next_salt_hex);
+    if (nextBytes && nextBytes.length === 32) {
+      saltCache.set(`${hubUrl}:${siteId}:${data.next_day}`, nextBytes);
+    }
+  }
+  return saltCache.get(key) || (data.salt_hex ? hexToBytes(data.salt_hex) : null);
+}
+
+function stripWww(h) {
+  return h.toLowerCase().replace(/^www\./, "");
+}
+
+function extractReferrerHost(referrer, selfHosts) {
+  if (!referrer) return undefined;
+  try {
+    const host = new URL(referrer).hostname.toLowerCase();
+    if (!host || selfHosts.has(stripWww(host))) return undefined;
+    return host;
+  } catch {
+    return undefined;
+  }
+}
+
+function detectAiReferral(referrerHost, utmSource) {
+  if (referrerHost) {
+    const h = referrerHost.toLowerCase();
+    for (const [domain, name] of AI_REFERRAL_DOMAINS) {
+      if (h === domain || h.endsWith(`.${domain}`)) return name;
+    }
+  }
+  if (utmSource) {
+    const u = utmSource.trim().toLowerCase();
+    for (const [domain, name] of AI_REFERRAL_DOMAINS) {
+      if (u === domain) return name;
+    }
+    if (AI_UTM_ALIASES.has(u)) return AI_UTM_ALIASES.get(u);
+  }
+  return undefined;
+}
+
+function looksLikeBrowser(uaLower) {
+  const hasPrefix = uaLower.includes("mozilla/") || uaLower.includes("opera/");
+  const hasEngine =
+    uaLower.includes("applewebkit/") ||
+    uaLower.includes("gecko/") ||
+    uaLower.includes("trident/") ||
+    uaLower.includes("presto/") ||
+    uaLower.includes("chrome/") ||
+    uaLower.includes("crios/") ||
+    uaLower.includes("firefox/") ||
+    uaLower.includes("fxios/") ||
+    uaLower.includes("safari/") ||
+    uaLower.includes("edg/");
+  return hasPrefix && hasEngine;
+}
+
+function extractClientToken(ua) {
+  const token = (ua || "").trim().split(/\s+/)[0];
+  if (!token || token === "-" || token.toLowerCase().startsWith("mozilla/")) return undefined;
+  return token.slice(0, 40);
+}
+
+export function classifyRequest(userAgent, referrerHost, utmSource) {
+  const uaLower = (userAgent || "").toLowerCase();
+  if (!uaLower.trim()) return { traffic_kind: "bot", bot_name: "Empty-UA" };
+  for (const [needle, canonical] of AI_CRAWLERS) {
+    if (uaLower.includes(needle)) return { traffic_kind: "ai_crawler", bot_name: canonical };
+  }
+  for (const [needle, canonical] of KNOWN_BOTS) {
+    if (uaLower.includes(needle)) return { traffic_kind: "bot", bot_name: canonical };
+  }
+  if (
+    uaLower.includes("bot") ||
+    uaLower.includes("spider") ||
+    uaLower.includes("crawler") ||
+    uaLower.includes("scraper") ||
+    uaLower.includes("slurp") ||
+    uaLower.includes("monitor") ||
+    uaLower.includes("healthcheck") ||
+    uaLower.includes("uptime")
+  ) {
+    return { traffic_kind: "bot", bot_name: extractClientToken(userAgent) || "GenericBot" };
+  }
+  if (!looksLikeBrowser(uaLower)) {
+    return { traffic_kind: "bot", bot_name: extractClientToken(userAgent) || "UnknownClient" };
+  }
+  return { traffic_kind: "human", ai_referral: detectAiReferral(referrerHost, utmSource) };
+}
+
+export function parseClient(userAgent) {
+  const ua = (userAgent || "").toLowerCase();
+  if (!ua.trim()) return {};
+
+  let browser;
+  if (ua.includes("edg/") || ua.includes("edga/") || ua.includes("edgios/")) browser = "Edge";
+  else if (ua.includes("opr/") || ua.includes("opera/")) browser = "Opera";
+  else if (ua.includes("samsungbrowser/")) browser = "Samsung Internet";
+  else if (ua.includes("duckduckgo/")) browser = "DuckDuckGo";
+  else if (ua.includes("firefox/") || ua.includes("fxios/")) browser = "Firefox";
+  else if (ua.includes("chrome/") || ua.includes("crios/")) browser = "Chrome";
+  else if (ua.includes("safari/")) browser = "Safari";
+  else if (ua.includes("msie ") || ua.includes("trident/")) browser = "IE";
+
+  let os;
+  if (ua.includes("iphone") || ua.includes("ipad") || ua.includes("ipod")) os = "iOS";
+  else if (ua.includes("android")) os = "Android";
+  else if (ua.includes("cros ") || ua.includes("; cros")) os = "ChromeOS";
+  else if (ua.includes("windows")) os = "Windows";
+  else if (ua.includes("mac os x") || ua.includes("macintosh")) os = "macOS";
+  else if (ua.includes("linux")) os = "Linux";
+
+  let device;
+  if (
+    ua.includes("ipad") ||
+    ua.includes("tablet") ||
+    ua.includes("playbook") ||
+    ua.includes("silk/") ||
+    (ua.includes("android") && !ua.includes("mobile"))
+  ) {
+    device = "tablet";
+  } else if (
+    ua.includes("mobile") ||
+    ua.includes("iphone") ||
+    ua.includes("ipod") ||
+    ua.includes("android")
+  ) {
+    device = "mobile";
+  } else if (os || browser) {
+    device = "desktop";
+  }
+
+  return { browser, os, device };
+}
+
+function normalizePath(rawPath) {
+  if (!rawPath) return "/";
+  const idx = rawPath.indexOf("?");
+  let p = idx >= 0 ? rawPath.slice(0, idx) : rawPath;
+  if (!p.startsWith("/")) p = `/${p}`;
+  if (p === "/index.html") p = "/";
+  else if (p.endsWith("/index.html")) p = p.slice(0, -"/index.html".length) || "/";
+  return p.slice(0, 2048);
+}
+
+function parseUtms(search) {
+  if (!search) return {};
+  const params = new URLSearchParams(search);
+  return {
+    utm_source: params.get("utm_source")?.trim() || undefined,
+    utm_medium: params.get("utm_medium")?.trim() || undefined,
+    utm_campaign: params.get("utm_campaign")?.trim() || undefined,
+  };
+}
+
+export function shouldTrackEdgePath(method, pathname) {
+  if (method !== "GET" && method !== "HEAD") return false;
+  if (pathname.startsWith("/.well-known/") || pathname === "/_d.js" || pathname === "/_d") {
+    return false;
+  }
+  return !STATIC_EXT_RE.test(pathname);
+}
+
+/**
+ * Create a reusable Web-Standards edge bridge for any platform adapter.
+ */
+export function createEdgeBridge(opts) {
+  const hubUrl = (opts.hubUrl || "").replace(/\/+$/, "");
+  const token = opts.token || "";
+  const siteId = opts.siteId || "default";
+  const platform = opts.platform || "edge";
+  const agentId = opts.agentId || `${platform}:${siteId}`;
+  const version = opts.version || `${platform}-${EDGE_VERSION}`;
+  const selfHosts = new Set((opts.selfHosts || []).map(stripWww));
+
+  async function shipEvent(event) {
+    if (!hubUrl || !token) return;
+    await fetch(`${hubUrl}/ingest/v1/batch`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        agent_id: agentId,
+        version,
+        spool_depth: 0,
+        events: [event],
+      }),
+    });
+  }
+
+  function isAllowedOrigin(request, requestUrl) {
+    const origin = request.headers.get("Origin");
+    if (!origin) return false;
+    try {
+      const originHost = stripWww(new URL(origin.trim()).hostname);
+      if (selfHosts.size > 0) return selfHosts.has(originHost);
+      return originHost === stripWww(requestUrl.hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  async function handleBeaconScript(fetchInit) {
+    if (hubUrl) {
+      try {
+        const upstream = await fetch(`${hubUrl}/d.js`, fetchInit);
+        if (upstream.ok) {
+          return new Response(await upstream.text(), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/javascript; charset=utf-8",
+              "Cache-Control": "public, max-age=3600",
+            },
+          });
+        }
+      } catch {
+        // Fall through to inline copy
+      }
+    }
+    return new Response(FALLBACK_D_JS, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "public, max-age=3600",
+      },
+    });
+  }
+
+  async function handleBeaconPost(request, meta) {
+    const requestUrl = new URL(request.url);
+    if (!isAllowedOrigin(request, requestUrl)) {
+      return new Response(null, { status: 403 });
+    }
+
+    let rawText = "";
+    try {
+      rawText = await request.text();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    if (!rawText || rawText.length > 8192) return new Response(null, { status: 400 });
+
+    let data;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+
+    // Pin strictly to configured siteId; reject cross-site injection attempts.
+    if (typeof data.s === "string" && data.s.trim() && data.s.trim() !== siteId) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (hubUrl && token) {
+      const ip = meta.ip || "";
+      const ua = request.headers.get("User-Agent") || "";
+      const rawP = typeof data.p === "string" ? data.p : "/";
+      const qIdx = rawP.indexOf("?");
+      const search = qIdx >= 0 ? rawP.slice(qIdx) : "";
+      const path = normalizePath(rawP);
+      const effectiveSelf = selfHosts.size > 0 ? selfHosts : new Set([stripWww(requestUrl.hostname)]);
+      const referrerHost = extractReferrerHost(typeof data.r === "string" ? data.r : "", effectiveSelf);
+      const { utm_source, utm_medium, utm_campaign } = parseUtms(search);
+      const viewport = typeof data.w === "string" && data.w.length <= 32 ? data.w : undefined;
+      const eventName =
+        typeof data.e === "string" && data.e.trim() ? data.e.trim().slice(0, 256) : undefined;
+      const ts = Math.floor(Date.now() / 1000);
+
+      const job = (async () => {
+        try {
+          const salt = await getDailySalt(hubUrl, token, siteId, utcDay(ts));
+          if (!salt) return;
+          const visitor_hash = await computeVisitorHash(salt, siteId, ip, ua);
+          const cls = classifyRequest(ua, referrerHost, utm_source);
+          const client = cls.traffic_kind === "human" ? parseClient(ua) : {};
+          await shipEvent({
+            site_id: siteId,
+            ts,
+            visitor_hash,
+            path,
+            status: 200,
+            bytes: 0,
+            referrer_host: referrerHost,
+            traffic_kind: cls.traffic_kind,
+            bot_name: cls.bot_name,
+            ai_referral: cls.ai_referral,
+            country: meta.country,
+            region: meta.region,
+            city: meta.city,
+            asn: meta.asn,
+            ...client,
+            utm_source,
+            utm_medium,
+            utm_campaign,
+            viewport,
+            source: "js",
+            event_name: eventName,
+          });
+        } catch {
+          // Never fail visitor responses due to analytics delivery
+        }
+      })();
+
+      if (meta.waitUntil) meta.waitUntil(job);
+    }
+
+    return new Response(null, { status: 202, headers: { "Cache-Control": "no-store" } });
+  }
+
+  function trackEdgeResponse(request, response, meta) {
+    if (!hubUrl || !token) return;
+    const url = new URL(request.url);
+    if (!shouldTrackEdgePath(request.method, url.pathname)) return;
+
+    const ip = meta.ip || "";
+    const ua = request.headers.get("User-Agent") || "";
+    const effectiveSelf = selfHosts.size > 0 ? selfHosts : new Set([stripWww(url.hostname)]);
+    const referrerHost = extractReferrerHost(request.headers.get("Referer") || "", effectiveSelf);
+    const { utm_source, utm_medium, utm_campaign } = parseUtms(url.search);
+    const path = normalizePath(url.pathname);
+    const status = response?.status || 200;
+    const bytes = Number(response?.headers?.get("Content-Length") || 0) || 0;
+    const ts = Math.floor(Date.now() / 1000);
+
+    const job = (async () => {
+      try {
+        const salt = await getDailySalt(hubUrl, token, siteId, utcDay(ts));
+        if (!salt) return;
+        const visitor_hash = await computeVisitorHash(salt, siteId, ip, ua);
+        const cls = classifyRequest(ua, referrerHost, utm_source);
+        const client = cls.traffic_kind === "human" ? parseClient(ua) : {};
+        await shipEvent({
+          site_id: siteId,
+          ts,
+          visitor_hash,
+          path,
+          status,
+          bytes,
+          referrer_host: referrerHost,
+          traffic_kind: cls.traffic_kind,
+          bot_name: cls.bot_name,
+          ai_referral: cls.ai_referral,
+          country: meta.country,
+          region: meta.region,
+          city: meta.city,
+          asn: meta.asn,
+          ...client,
+          utm_source,
+          utm_medium,
+          utm_campaign,
+          source: "server",
+        });
+      } catch {
+        // Never fail visitor responses due to analytics delivery
+      }
+    })();
+
+    if (meta.waitUntil) meta.waitUntil(job);
+  }
+
+  return {
+    handleBeaconScript,
+    handleBeaconPost,
+    trackEdgeResponse,
+  };
+}

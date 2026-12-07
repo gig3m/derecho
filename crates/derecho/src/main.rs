@@ -80,7 +80,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Print ready-to-drop config snippets (nginx, nginx-proxy, caddy, caddy-proxy, logrotate, systemd-server, systemd-agent, script)
+    /// Print ready-to-drop config snippets (nginx, nginx-proxy, caddy, caddy-proxy, logrotate, systemd-server, systemd-agent, script, cloudflare-worker, cloudflare-pages, vercel-middleware, netlify-edge)
     Snippet { target: String },
     /// Take a consistent online SQLite backup snapshot of the live WAL database
     Backup {

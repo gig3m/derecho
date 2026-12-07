@@ -1,0 +1,202 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  AI_CRAWLERS,
+  KNOWN_BOTS,
+  AI_REFERRAL_DOMAINS,
+  computeVisitorHash,
+} from "../src/core.js";
+import { createCloudflareWorkerHandler } from "../src/cloudflare-worker.js";
+import { createCloudflarePagesMiddleware } from "../src/cloudflare-pages.js";
+import { createVercelMiddleware } from "../src/vercel.js";
+import { createNetlifyEdgeHandler } from "../src/netlify.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const classifyRsPath = path.resolve(__dirname, "../../../crates/derecho-core/src/classify.rs");
+const classifyRs = fs.readFileSync(classifyRsPath, "utf8");
+
+function parseRustPairs(src, constName) {
+  const re = new RegExp(`const ${constName}:[^=]+=\\s*&\\[([\\s\\S]*?)\\];`);
+  const m = src.match(re);
+  assert.ok(m, `Could not find ${constName} in classify.rs`);
+  const pairs = [];
+  for (const row of m[1].matchAll(/\("([^"]+)",\s*"([^"]+)"\)/g)) {
+    pairs.push([row[1], row[2]]);
+  }
+  return pairs;
+}
+
+// 1. Exact classifier table parity against derecho-core/src/classify.rs
+assert.deepEqual(AI_CRAWLERS, parseRustPairs(classifyRs, "AI_CRAWLERS"), "AI_CRAWLERS drifted from derecho-core");
+assert.deepEqual(KNOWN_BOTS, parseRustPairs(classifyRs, "KNOWN_BOTS"), "KNOWN_BOTS drifted from derecho-core");
+assert.deepEqual(
+  AI_REFERRAL_DOMAINS,
+  parseRustPairs(classifyRs, "AI_REFERRAL_DOMAINS"),
+  "AI_REFERRAL_DOMAINS drifted from derecho-core"
+);
+
+// 2. Bit-for-bit visitor_hash parity
+const saltHex = "d7254279b1e6ac64c1b9f13fefdbfbdffbf864c2d1fa92f8b618cf00f199692f";
+const saltBytes = Uint8Array.from(Buffer.from(saltHex, "hex"));
+const expectedHash = crypto
+  .createHash("sha256")
+  .update(saltBytes)
+  .update(Buffer.from([0]))
+  .update("mysite")
+  .update(Buffer.from([0]))
+  .update("198.51.100.7")
+  .update(Buffer.from([0]))
+  .update("Mozilla/5.0 AppleWebKit/537.36 Chrome/131.0")
+  .digest("hex")
+  .slice(0, 32);
+
+assert.equal(
+  await computeVisitorHash(saltBytes, "mysite", "198.51.100.7", "Mozilla/5.0 AppleWebKit/537.36 Chrome/131.0"),
+  expectedHash
+);
+assert.equal(
+  await computeVisitorHash(saltBytes, "mysite", "::ffff:198.51.100.7", "Mozilla/5.0 AppleWebKit/537.36 Chrome/131.0"),
+  expectedHash
+);
+
+// 3. Test all 4 adapters (Cloudflare Worker, Cloudflare Pages, Vercel, Netlify)
+const shipped = [];
+globalThis.fetch = async (url, init) => {
+  const u = String(url);
+  if (u.includes("/ingest/v1/salt")) {
+    return new Response(
+      JSON.stringify({ site_id: "mysite", day: 20261207, salt_hex: saltHex, expires_at: 9999999999 }),
+      { status: 200 }
+    );
+  }
+  if (u.includes("/ingest/v1/batch")) {
+    shipped.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ accepted: 1, dropped: 0 }), { status: 200 });
+  }
+  if (u.endsWith("/d.js")) return new Response("/* d.js */", { status: 200 });
+  throw new Error("unexpected fetch: " + u);
+};
+
+const waits = [];
+const waitUntil = (p) => waits.push(p);
+
+// 3a. Cloudflare Worker: origin/site pinning + hybrid hash parity
+const cfWorker = createCloudflareWorkerHandler({ selfHosts: ["example.com"] });
+const cfEnv = {
+  DERECHO_HUB_URL: "https://in.derecho.dev",
+  DERECHO_AGENT_TOKEN: "tok",
+  DERECHO_SITE_ID: "mysite",
+  ASSETS: { fetch: async () => new Response("<html>ok</html>", { status: 200 }) },
+};
+const forged = await cfWorker.fetch(
+  new Request("https://example.com/_d", {
+    method: "POST",
+    headers: { Origin: "https://example.com" },
+    body: JSON.stringify({ s: "foreign-site", p: "/" }),
+  }),
+  cfEnv,
+  { waitUntil }
+);
+assert.equal(forged.status, 403);
+
+const foreignOrigin = await cfWorker.fetch(
+  new Request("https://example.com/_d", {
+    method: "POST",
+    headers: { Origin: "https://evil.test" },
+    body: JSON.stringify({ s: "mysite", p: "/" }),
+  }),
+  cfEnv,
+  { waitUntil }
+);
+assert.equal(foreignOrigin.status, 403);
+
+const cfPageReq = new Request("https://example.com/pricing", {
+  headers: {
+    "CF-Connecting-IP": "198.51.100.7",
+    "User-Agent": "Mozilla/5.0 AppleWebKit/537.36 Chrome/131.0",
+    Referer: "https://chatgpt.com/",
+  },
+});
+cfPageReq.cf = { country: "US", regionCode: "TX", city: "Tyler", asn: 7018 };
+await cfWorker.fetch(cfPageReq, cfEnv, { waitUntil });
+
+const cfBeaconReq = new Request("https://example.com/_d", {
+  method: "POST",
+  headers: {
+    Origin: "https://example.com",
+    "CF-Connecting-IP": "198.51.100.7",
+    "User-Agent": "Mozilla/5.0 AppleWebKit/537.36 Chrome/131.0",
+  },
+  body: JSON.stringify({ s: "mysite", p: "/pricing", r: "https://chatgpt.com/", w: "1440x900" }),
+});
+cfBeaconReq.cf = { country: "US", regionCode: "TX", city: "Tyler", asn: 7018 };
+const cfBeaconRes = await cfWorker.fetch(cfBeaconReq, cfEnv, { waitUntil });
+assert.equal(cfBeaconRes.status, 202);
+
+// 3b. Cloudflare Pages
+const cfPages = createCloudflarePagesMiddleware({ selfHosts: ["example.com"] });
+await cfPages({
+  request: new Request("https://example.com/llms.txt", {
+    headers: { "CF-Connecting-IP": "20.171.207.1", "User-Agent": "GPTBot/1.2" },
+  }),
+  env: cfEnv,
+  next: async () => new Response("llms", { status: 200 }),
+  waitUntil,
+});
+
+// 3c. Vercel Edge Middleware
+const vercelMw = createVercelMiddleware({
+  hubUrl: "https://in.derecho.dev",
+  token: "tok",
+  siteId: "mysite",
+  selfHosts: ["example.com"],
+});
+const vRes = await vercelMw(
+  new Request("https://example.com/docs", {
+    headers: {
+      "x-forwarded-for": "198.51.100.7, 10.0.0.1",
+      "x-vercel-ip-country": "US",
+      "x-vercel-ip-city": "San%20Francisco",
+      "User-Agent": "Mozilla/5.0 AppleWebKit/537.36 Chrome/131.0",
+    },
+  }),
+  { waitUntil }
+);
+assert.equal(vRes.headers.get("x-middleware-next"), "1");
+
+// 3d. Netlify Edge Functions
+const netlifyFn = createNetlifyEdgeHandler({
+  hubUrl: "https://in.derecho.dev",
+  token: "tok",
+  siteId: "mysite",
+  selfHosts: ["example.com"],
+});
+await netlifyFn(
+  new Request("https://example.com/about", {
+    headers: { "User-Agent": "ClaudeBot/1.0" },
+  }),
+  {
+    ip: "160.79.104.10",
+    geo: { country: { code: "US" }, subdivision: { code: "CA" }, city: "San Francisco" },
+    next: async () => new Response("about", { status: 200 }),
+    waitUntil,
+  }
+);
+
+await Promise.all(waits);
+assert.equal(shipped.length, 5, `expected 5 shipped batches, got ${shipped.length}`);
+assert.equal(shipped[0].events[0].visitor_hash, shipped[1].events[0].visitor_hash, "CF hybrid hash parity");
+assert.equal(shipped[0].agent_id, "cf-worker:mysite");
+assert.equal(shipped[2].events[0].bot_name, "GPTBot");
+assert.equal(shipped[3].agent_id, "vercel-edge:mysite");
+assert.equal(shipped[3].events[0].city, "San Francisco");
+assert.equal(shipped[4].agent_id, "netlify-edge:mysite");
+assert.equal(shipped[4].events[0].bot_name, "ClaudeBot");
+
+console.log(
+  `ALL @derecho/edge PARITY TESTS PASSED (${AI_CRAWLERS.length} AI crawlers, ${KNOWN_BOTS.length} bots, ${AI_REFERRAL_DOMAINS.length} AI referrals, 4 platform adapters verified).`
+);
