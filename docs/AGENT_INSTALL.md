@@ -28,6 +28,7 @@ Install and verify `derecho` in standalone mode on <HOST> for <DOMAIN> (site_id:
    - Proxy `/_d.js` and `/_d` on `<DOMAIN>` -> `http://127.0.0.1:8090` (run `derecho snippet nginx-proxy` or `caddy-proxy` for exact headers)
 7. Add `<script defer src="/_d.js" data-site="<SITE_ID>"></script>` to the site's HTML `<head>`.
 8. Verify: run `derecho test-hit --url http://127.0.0.1:8090 --site <SITE_ID> --json`, check `GET https://<DOMAIN>/_d.js` returns 200, and confirm `POST https://analytics.<DOMAIN>/api/v1/probe` reports `installed: true, matched_site: true`.
+9. Mint a one-time dashboard password setup link via `POST https://analytics.<DOMAIN>/api/v1/password/link` (Bearer `admin_token`, `{"ttl_secs": 300}`) and return the `/setup-password?code=...` URL in your final reply so I can set my password and sign in immediately.
 ```
 
 ---
@@ -53,6 +54,7 @@ Set up a central `derecho` analytics hub on <HUB_HOST> at `https://<HUB_DOMAIN>`
 6. Reverse proxy `https://<HUB_DOMAIN>` -> `http://127.0.0.1:8090` with Caddy or Nginx.
 7. Set up a daily systemd timer running `derecho --config /etc/derecho/server.toml backup -o /var/backups/derecho/derecho-$(date +%F).db` (7-day retention).
 8. Verify: `curl -fsS https://<HUB_DOMAIN>/healthz`, check Fleet Health shows City GeoIP + ASN + live AI crawler CIDRs, and if a webhook was configured, verify `POST /api/v1/webhooks/test` returns `ok: true`.
+9. Mint a one-time dashboard password setup link via `POST https://<HUB_DOMAIN>/api/v1/password/link` (Bearer `admin_token`, `{"ttl_secs": 300}`) and return the `/setup-password?code=...` URL in your final reply so I can set my password and sign in immediately.
 ```
 
 ---
