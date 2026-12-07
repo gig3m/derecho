@@ -38,6 +38,7 @@ async fn spawn_test_hub(
             flush_batch_size: 200,
             dedup_window_secs: 5,
             retention_days: 90,
+            rollup_retention_days: None,
         })
         .unwrap(),
     );

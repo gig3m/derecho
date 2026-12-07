@@ -33,6 +33,9 @@ pub struct WriterConfig {
     pub flush_batch_size: usize,
     pub dedup_window_secs: i64,
     pub retention_days: u32,
+    /// Optional explicit retention (in days) for hourly rollups and `daily_visitors`.
+    /// When `None`, defaults to `max(2 * retention_days, 1095)` (3 years).
+    pub rollup_retention_days: Option<u32>,
 }
 
 pub struct WriterHandle {
@@ -134,7 +137,7 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
     let max_retry_buf = (cfg.flush_batch_size * 10).max(10_000);
 
     // Initial prune on startup.
-    if let Err(e) = prune_old_raw_events(&conn, cfg.retention_days) {
+    if let Err(e) = prune_old_raw_events(&conn, cfg.retention_days, cfg.rollup_retention_days) {
         tracing::warn!(error = %e, "failed initial raw_events retention prune");
     }
 
@@ -164,7 +167,9 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
                     last_flush = Instant::now();
                 }
                 if last_prune.elapsed() >= Duration::from_secs(3600) {
-                    if let Err(e) = prune_old_raw_events(&conn, cfg.retention_days) {
+                    if let Err(e) =
+                        prune_old_raw_events(&conn, cfg.retention_days, cfg.rollup_retention_days)
+                    {
                         tracing::warn!(error = %e, "failed periodic raw_events retention prune");
                     }
                     last_prune = Instant::now();
@@ -222,7 +227,9 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
                 last_flush = Instant::now();
 
                 if last_prune.elapsed() >= Duration::from_secs(3600) {
-                    if let Err(e) = prune_old_raw_events(&conn, cfg.retention_days) {
+                    if let Err(e) =
+                        prune_old_raw_events(&conn, cfg.retention_days, cfg.rollup_retention_days)
+                    {
                         tracing::warn!(error = %e, "failed periodic raw_events retention prune");
                     }
                     last_prune = Instant::now();
@@ -279,7 +286,11 @@ fn upsert_agent_heartbeat(
     Ok(())
 }
 
-fn prune_old_raw_events(conn: &Connection, retention_days: u32) -> rusqlite::Result<usize> {
+fn prune_old_raw_events(
+    conn: &Connection,
+    retention_days: u32,
+    rollup_retention_days: Option<u32>,
+) -> rusqlite::Result<usize> {
     let now = Utc::now().timestamp();
     // Always purge persisted daily salts older than yesterday from kv_settings,
     // even when raw_events retention is disabled (`retention_days == 0`).
@@ -305,17 +316,21 @@ fn prune_old_raw_events(conn: &Connection, retention_days: u32) -> rusqlite::Res
     let cutoff = now - (retention_days as i64) * 86_400;
     let deleted = conn.execute("DELETE FROM raw_events WHERE ts < ?1", [cutoff])?;
     let _ = conn.execute("DELETE FROM sessions WHERE last_ts < ?1", [cutoff])?;
-    // Keep at least 730 days (or 2x retention_days) of `daily_visitors` so even the max 365d
-    // dashboard view and its previous-365d comparison remain accurate while bounding growth.
-    let visitor_days = (retention_days as i64).saturating_mul(2).max(730);
+    // Prune hourly rollup tables according to explicit plan rollup_retention_days (if configured)
+    // or at least 3 years (1095 days, or 2x retention_days) for standalone instances.
+    let rollup_days = match rollup_retention_days {
+        Some(days) => (days as i64).max(retention_days as i64),
+        None => (retention_days as i64).saturating_mul(2).max(1095),
+    };
+    let visitor_days = match rollup_retention_days {
+        Some(_) => rollup_days,
+        None => (retention_days as i64).saturating_mul(2).max(730),
+    };
     let visitor_cutoff_day = utc_day(now - visitor_days * 86_400);
     let _ = conn.execute(
         "DELETE FROM daily_visitors WHERE day < ?1",
         [visitor_cutoff_day],
     )?;
-    // Prune hourly rollup tables older than at least 3 years (1095 days, or 2x retention_days)
-    // so long-running standalone instances stay bounded without losing multi-year comparisons.
-    let rollup_days = (retention_days as i64).saturating_mul(2).max(1095);
     let rollup_cutoff_hour = now - rollup_days * 86_400;
     for table in [
         "stats_hourly",
@@ -691,7 +706,7 @@ mod tests {
         )
         .unwrap();
 
-        prune_old_raw_events(&conn, 90).unwrap();
+        prune_old_raw_events(&conn, 90, None).unwrap();
 
         let hourly_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM stats_hourly", [], |r| r.get(0))
@@ -705,6 +720,36 @@ mod tests {
         assert_eq!(
             ai_count, 0,
             "old stats_ai_crawlers_hourly row should be pruned"
+        );
+    }
+
+    #[test]
+    fn explicit_rollup_retention_days_preserves_five_year_rollups() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_migrations(&conn).unwrap();
+        let now = Utc::now().timestamp();
+        let day_1200 = now - 1200 * 86_400; // within 5 years (1825d), > default 3 years (1095d)
+        let day_2000 = now - 2000 * 86_400; // older than 5 years
+
+        conn.execute(
+            "INSERT INTO stats_hourly (site_id, hour_ts, path, pageviews) VALUES ('s', ?1, '/', 7)",
+            [day_1200],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stats_hourly (site_id, hour_ts, path, pageviews) VALUES ('s', ?1, '/', 2)",
+            [day_2000],
+        )
+        .unwrap();
+
+        prune_old_raw_events(&conn, 90, Some(1825)).unwrap();
+
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stats_hourly", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            kept, 1,
+            "1200-day rollup must survive 5-year retention while 2000-day is pruned"
         );
     }
 }

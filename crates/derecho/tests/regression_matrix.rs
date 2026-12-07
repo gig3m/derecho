@@ -28,6 +28,7 @@ async fn spawn_test_hub(
             flush_batch_size: 100,
             dedup_window_secs: 10,
             retention_days: 90,
+            rollup_retention_days: None,
         })
         .unwrap(),
     );
@@ -478,6 +479,7 @@ async fn regression_5_human_5xx_visibility_and_out_of_order_sessions() {
         flush_batch_size: 100,
         dedup_window_secs: 0,
         retention_days: 90,
+        rollup_retention_days: None,
     })
     .unwrap();
     let salt = [42u8; 32];

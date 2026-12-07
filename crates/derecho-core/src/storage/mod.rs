@@ -211,6 +211,7 @@ mod tests {
             flush_batch_size: 100,
             dedup_window_secs: 10,
             retention_days: 90,
+            rollup_retention_days: None,
         })
         .unwrap();
 

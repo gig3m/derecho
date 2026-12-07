@@ -56,6 +56,7 @@ async fn e2e_agent_tails_caddy_log_ships_zstd_batch_and_dedups_with_js_beacon() 
             flush_batch_size: 100,
             dedup_window_secs: 10,
             retention_days: 90,
+            rollup_retention_days: None,
         })
         .unwrap(),
     );
@@ -592,6 +593,7 @@ async fn mcp_password_setup_link_and_toml_hard_win_e2e() {
             flush_batch_size: 100,
             dedup_window_secs: 10,
             retention_days: 90,
+            rollup_retention_days: None,
         })
         .unwrap(),
     );
@@ -748,6 +750,7 @@ async fn password_login_session_and_rate_limit_e2e() {
             flush_batch_size: 100,
             dedup_window_secs: 10,
             retention_days: 90,
+            rollup_retention_days: None,
         })
         .unwrap(),
     );

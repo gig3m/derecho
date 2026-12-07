@@ -237,6 +237,7 @@ async fn main() -> anyhow::Result<()> {
                 flush_batch_size: cfg.server.flush_batch_size,
                 dedup_window_secs: cfg.server.dedup_window_secs,
                 retention_days: cfg.server.retention_days,
+                rollup_retention_days: None,
             })?;
             let summary = derecho_core::catalog::RuntimeCatalog::import_from_toml(&cfg, &store)?;
             println!(
@@ -461,6 +462,7 @@ async fn run_hub(cfg: Config, with_local_tailers: bool) -> anyhow::Result<()> {
         flush_batch_size: cfg.server.flush_batch_size,
         dedup_window_secs: cfg.server.dedup_window_secs,
         retention_days: cfg.server.retention_days,
+        rollup_retention_days: None,
     })?);
     let salts = Arc::new(DailySaltStore::with_store(store.clone()));
     let asn_path = cfg
