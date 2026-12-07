@@ -250,6 +250,17 @@ CREATE TABLE IF NOT EXISTS site_annotations (
 CREATE INDEX IF NOT EXISTS idx_site_annotations_site_ts ON site_annotations(site_id, ts);
 "#;
 
+const V11_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS site_funnels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    steps_json TEXT NOT NULL,
+    created_ts INTEGER NOT NULL,
+    UNIQUE(site_id, name)
+);
+"#;
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (2, V2_SCHEMA),
     (3, V3_SCHEMA),
@@ -260,6 +271,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (8, V8_SCHEMA),
     (9, V9_SCHEMA),
     (10, V10_SCHEMA),
+    (11, V11_SCHEMA),
 ];
 
 pub fn apply_migrations(conn: &Connection) -> rusqlite::Result<()> {

@@ -348,6 +348,36 @@ pub struct Annotation {
     pub note: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunnelStepConfig {
+    pub label: String,
+    pub kind: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunnelConfig {
+    pub name: String,
+    pub steps: Vec<FunnelStepConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunnelStepStat {
+    pub label: String,
+    pub kind: String,
+    pub target: String,
+    pub visitors: i64,
+    pub conversion_rate_pct: f64,
+    pub dropoff_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunnelStat {
+    pub name: String,
+    pub steps: Vec<FunnelStepStat>,
+    pub overall_conversion_pct: f64,
+}
+
 /// Returns true when an AI bot name represents an interactive user-triggered assistant
 /// fetching a page on behalf of a person (distinct from background training/indexing crawlers).
 pub fn is_user_assistant_bot(bot_name: &str) -> bool {
@@ -397,6 +427,8 @@ pub struct SiteReport {
     pub changes: Vec<ChangeFinding>,
     #[serde(default)]
     pub annotations: Vec<Annotation>,
+    #[serde(default)]
+    pub funnels: Vec<FunnelStat>,
     pub agents: Vec<AgentStatus>,
 }
 
@@ -1274,6 +1306,7 @@ pub fn query_site_report_filtered(
             audience: AudienceSplit::default(),
             changes: vec![],
             annotations: vec![],
+            funnels: vec![],
             agents: query_agents_for_site(conn, site_id)?,
         });
     }
@@ -1687,6 +1720,7 @@ pub fn query_site_report_filtered(
         audience: AudienceSplit::default(),
         changes: vec![],
         annotations: vec![],
+        funnels: vec![],
         agents: query_agents_for_site(conn, site_id)?,
     })
 }
@@ -1713,6 +1747,167 @@ pub fn query_annotations(
         })
     })?;
     rows.collect()
+}
+
+pub fn query_site_funnels_config(
+    conn: &Connection,
+    site_id: &str,
+) -> rusqlite::Result<Vec<FunnelConfig>> {
+    let mut stmt = conn
+        .prepare("SELECT name, steps_json FROM site_funnels WHERE site_id = ?1 ORDER BY id ASC")?;
+    let rows = stmt.query_map([site_id], |r| {
+        let name: String = r.get(0)?;
+        let steps_json: String = r.get(1)?;
+        let steps: Vec<FunnelStepConfig> = serde_json::from_str(&steps_json).unwrap_or_default();
+        Ok(FunnelConfig { name, steps })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let cfg = row?;
+        if cfg.steps.len() >= 2 {
+            out.push(cfg);
+        }
+    }
+    Ok(out)
+}
+
+fn step_matches_event(step: &FunnelStepConfig, path: &str, event_name: Option<&str>) -> bool {
+    let target = step.target.as_str();
+    match step.kind.as_str() {
+        "event" => match event_name {
+            Some(ev) => {
+                if let Some(prefix) = target.strip_suffix('*') {
+                    ev.starts_with(prefix)
+                } else {
+                    ev == target
+                }
+            }
+            None => false,
+        },
+        _ => {
+            if event_name.is_some() {
+                return false;
+            }
+            if let Some(prefix) = target.strip_suffix('*') {
+                path.starts_with(prefix)
+            } else {
+                path == target
+            }
+        }
+    }
+}
+
+/// Evaluate ordered multi-step funnels over `raw_events` in `[from_ts, to_ts]`.
+/// A visitor converts on step `i` only after matching steps `0..i` in chronological order.
+pub fn query_funnels(
+    conn: &Connection,
+    site_id: &str,
+    funnels: &[FunnelConfig],
+    from_ts: i64,
+    to_ts: i64,
+    filter: &ReportFilter,
+) -> rusqlite::Result<Vec<FunnelStat>> {
+    if funnels.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let sql = format!(
+        "SELECT visitor_hash, path, event_name
+         FROM raw_events
+         WHERE site_id = :site_id
+           AND ts >= :from_ts AND ts <= :to_ts
+           AND traffic_kind = 'human'
+           AND status < 400
+           {RAW_FILTER_SQL}
+         ORDER BY visitor_hash ASC, ts ASC, (event_name IS NOT NULL) ASC, id ASC"
+    );
+
+    let verified_flag: i64 = if filter.verified_only { 1 } else { 0 };
+    let no_page: Option<&str> = None;
+    let params: &[(&str, &dyn rusqlite::ToSql)] = &[
+        (":site_id", &site_id),
+        (":from_ts", &from_ts),
+        (":to_ts", &to_ts),
+        (":page", &no_page),
+        (":referrer", &filter.referrer),
+        (":country", &filter.country),
+        (":city", &filter.city),
+        (":browser", &filter.browser),
+        (":os", &filter.os),
+        (":device", &filter.device),
+        (":utm_source", &filter.utm_source),
+        (":utm_campaign", &filter.utm_campaign),
+        (":verified_only", &verified_flag),
+    ];
+
+    let mut counts: Vec<Vec<i64>> = funnels.iter().map(|f| vec![0i64; f.steps.len()]).collect();
+    let mut current_visitor: Option<Vec<u8>> = None;
+    let mut progress: Vec<usize> = vec![0usize; funnels.len()];
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params)?;
+    while let Some(row) = rows.next()? {
+        let visitor: Vec<u8> = row.get(0)?;
+        let path: String = row.get(1)?;
+        let event_name: Option<String> = row.get(2)?;
+
+        if current_visitor.as_deref() != Some(visitor.as_slice()) {
+            current_visitor = Some(visitor);
+            progress.fill(0);
+        }
+
+        for (fi, funnel) in funnels.iter().enumerate() {
+            let step_idx = progress[fi];
+            if step_idx < funnel.steps.len()
+                && step_matches_event(&funnel.steps[step_idx], &path, event_name.as_deref())
+            {
+                counts[fi][step_idx] += 1;
+                progress[fi] = step_idx + 1;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(funnels.len());
+    for (fi, funnel) in funnels.iter().enumerate() {
+        let first_visitors = counts[fi].first().copied().unwrap_or(0);
+        let mut step_stats = Vec::with_capacity(funnel.steps.len());
+        for (si, step) in funnel.steps.iter().enumerate() {
+            let v = counts[fi][si];
+            let conv = if first_visitors > 0 {
+                (v as f64 / first_visitors as f64) * 100.0
+            } else {
+                0.0
+            };
+            let dropoff = if si == 0 {
+                0.0
+            } else {
+                let prev = counts[fi][si - 1];
+                if prev > 0 {
+                    ((prev - v) as f64 / prev as f64) * 100.0
+                } else {
+                    0.0
+                }
+            };
+            step_stats.push(FunnelStepStat {
+                label: step.label.clone(),
+                kind: step.kind.clone(),
+                target: step.target.clone(),
+                visitors: v,
+                conversion_rate_pct: (conv * 10.0).round() / 10.0,
+                dropoff_pct: (dropoff * 10.0).round() / 10.0,
+            });
+        }
+        let overall = step_stats
+            .last()
+            .map(|s| s.conversion_rate_pct)
+            .unwrap_or(0.0);
+        out.push(FunnelStat {
+            name: funnel.name.clone(),
+            steps: step_stats,
+            overall_conversion_pct: overall,
+        });
+    }
+    Ok(out)
 }
 
 fn compute_audience_split(report: &SiteReport) -> AudienceSplit {
@@ -1915,6 +2110,10 @@ pub fn query_site_report_auto(
         report.changes = compute_change_findings(conn, site_id, from_ts, to_ts, &report)?;
     }
     report.annotations = query_annotations(conn, site_id, from_ts, to_ts)?;
+    let funnel_configs = query_site_funnels_config(conn, site_id)?;
+    if !funnel_configs.is_empty() {
+        report.funnels = query_funnels(conn, site_id, &funnel_configs, from_ts, to_ts, &effective)?;
+    }
     Ok(report)
 }
 

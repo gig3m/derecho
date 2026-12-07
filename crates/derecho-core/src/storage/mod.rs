@@ -171,6 +171,43 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
+    pub fn list_site_funnels(
+        &self,
+        site_id: &str,
+    ) -> Result<Vec<query::FunnelConfig>, StorageError> {
+        let conn = self.read_conn()?;
+        Ok(query::query_site_funnels_config(&conn, site_id)?)
+    }
+
+    pub fn upsert_site_funnel(
+        &self,
+        site_id: &str,
+        name: &str,
+        steps: &[query::FunnelStepConfig],
+    ) -> Result<(), StorageError> {
+        let conn = self.open_write_conn()?;
+        let steps_json = serde_json::to_string(steps).unwrap_or_else(|_| "[]".to_string());
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO site_funnels (site_id, name, steps_json, created_ts)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(site_id, name) DO UPDATE SET
+                steps_json = excluded.steps_json,
+                created_ts = excluded.created_ts",
+            rusqlite::params![site_id, name, steps_json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_site_funnel(&self, site_id: &str, name: &str) -> Result<bool, StorageError> {
+        let conn = self.open_write_conn()?;
+        let changed = conn.execute(
+            "DELETE FROM site_funnels WHERE site_id = ?1 AND name = ?2",
+            rusqlite::params![site_id, name],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn list_kv_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, StorageError> {
         let conn = self.read_conn()?;
         let pattern = format!("{prefix}%");
@@ -538,5 +575,118 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn ordered_funnel_conversion_and_dropoff() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("funnel.db");
+        let store = SqliteStore::open(WriterConfig {
+            db_path,
+            flush_interval_ms: 50,
+            flush_batch_size: 100,
+            dedup_window_secs: 10,
+            retention_days: 90,
+            rollup_retention_days: None,
+        })
+        .unwrap();
+
+        let base_ts = 1_733_500_000;
+        let mk_page = |v: u8, ts: i64, path: &str| IngestEvent {
+            site_id: "f1".into(),
+            ts,
+            visitor_hash: [v; 16],
+            path: path.into(),
+            status: 200,
+            bytes: 1000,
+            referrer_host: None,
+            traffic_kind: TrafficKind::Human,
+            bot_name: None,
+            bot_verified: None,
+            source: EventSource::Js,
+            country: Some("US".into()),
+            region: None,
+            city: None,
+            ai_referral: None,
+            event_name: None,
+            browser: Some("Chrome".into()),
+            os: Some("Linux".into()),
+            device: Some("desktop".into()),
+            utm_source: None,
+            utm_medium: None,
+            utm_campaign: None,
+            asn: None,
+            viewport: Some("1920x1080".into()),
+        };
+        let mk_ev = |v: u8, ts: i64, path: &str, ev: &str| {
+            let mut e = mk_page(v, ts, path);
+            e.event_name = Some(ev.into());
+            e
+        };
+
+        // v1: completes all 3 steps in order (/ -> /pricing -> signup)
+        // v2: reaches / and /pricing, drops before signup
+        // v3: reaches / only
+        // v4: fires signup BEFORE /pricing (out of order -> stops at step 2)
+        assert!(store.writer().try_send_events(vec![
+            mk_page(1, base_ts, "/"),
+            mk_page(1, base_ts + 10, "/pricing"),
+            mk_ev(1, base_ts + 20, "/pricing", "signup"),
+            mk_page(2, base_ts, "/"),
+            mk_page(2, base_ts + 15, "/pricing/pro"),
+            mk_page(3, base_ts, "/"),
+            mk_page(4, base_ts, "/"),
+            mk_ev(4, base_ts + 5, "/", "signup"),
+            mk_page(4, base_ts + 10, "/pricing"),
+        ]));
+        store.writer().flush_blocking();
+
+        store
+            .upsert_site_funnel(
+                "f1",
+                "Signup Flow",
+                &[
+                    query::FunnelStepConfig {
+                        label: "Home".into(),
+                        kind: "page".into(),
+                        target: "/".into(),
+                    },
+                    query::FunnelStepConfig {
+                        label: "Pricing".into(),
+                        kind: "page".into(),
+                        target: "/pricing*".into(),
+                    },
+                    query::FunnelStepConfig {
+                        label: "Signup".into(),
+                        kind: "event".into(),
+                        target: "signup".into(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let conn = store.read_conn().unwrap();
+        let report = query::query_site_report_auto(
+            &conn,
+            "f1",
+            base_ts - 3600,
+            base_ts + 3600,
+            10,
+            &query::ReportFilter::default(),
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(report.funnels.len(), 1);
+        let f = &report.funnels[0];
+        assert_eq!(f.name, "Signup Flow");
+        assert_eq!(f.steps.len(), 3);
+        assert_eq!(f.steps[0].visitors, 4);
+        assert_eq!(f.steps[1].visitors, 3); // v1, v2 (/pricing/pro wildcard), v4
+        assert_eq!(f.steps[2].visitors, 1); // only v1 fired signup AFTER /pricing
+        assert_eq!(f.overall_conversion_pct, 25.0);
+
+        assert!(store.delete_site_funnel("f1", "Signup Flow").unwrap());
+        assert!(store.list_site_funnels("f1").unwrap().is_empty());
     }
 }
