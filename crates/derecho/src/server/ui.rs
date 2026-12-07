@@ -1307,7 +1307,7 @@ pub async fn handle_dashboard(
         browser: q.browser.filter(|s| !s.trim().is_empty()),
         os: q.os.filter(|s| !s.trim().is_empty()),
         device: q.device.filter(|s| !s.trim().is_empty()),
-        verified_only: false,
+        ..ReportFilter::default()
     };
     let mut active_filters: Vec<(String, String)> = Vec::new();
     if let Some(ref p) = filter.page {

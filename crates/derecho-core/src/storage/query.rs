@@ -277,6 +277,10 @@ pub struct ReportFilter {
     pub os: Option<String>,
     pub device: Option<String>,
     #[serde(default)]
+    pub utm_source: Option<String>,
+    #[serde(default)]
+    pub utm_campaign: Option<String>,
+    #[serde(default)]
     pub verified_only: bool,
 }
 
@@ -293,6 +297,8 @@ impl ReportFilter {
             || self.browser.is_some()
             || self.os.is_some()
             || self.device.is_some()
+            || self.utm_source.is_some()
+            || self.utm_campaign.is_some()
     }
 }
 
@@ -323,6 +329,8 @@ pub struct SiteReport {
     pub sessions: SessionStats,
     pub timeseries: Vec<TimeseriesPoint>,
     pub top_pages: Vec<TopPage>,
+    #[serde(default)]
+    pub error_pages: Vec<TopPage>,
     pub top_referrers: Vec<TopReferrer>,
     pub ai_crawlers: Vec<AiCrawlerStat>,
     pub top_events: Vec<TopEvent>,
@@ -968,6 +976,8 @@ const RAW_FILTER_SQL: &str = "
            AND (:browser IS NULL OR browser = :browser)
            AND (:os IS NULL OR os = :os)
            AND (:device IS NULL OR device = :device)
+           AND (:utm_source IS NULL OR utm_source = :utm_source)
+           AND (:utm_campaign IS NULL OR utm_campaign = :utm_campaign)
            AND (:verified_only = 0 OR source IN ('hybrid', 'js'))";
 
 const SESSION_FILTER_SQL: &str = "
@@ -985,6 +995,8 @@ const SESSION_FILTER_SQL: &str = "
            AND (:browser IS NULL OR browser = :browser)
            AND (:os IS NULL OR os = :os)
            AND (:device IS NULL OR device = :device)
+           AND (:utm_source IS NULL OR utm_source = :utm_source)
+           AND (:utm_campaign IS NULL OR utm_campaign = :utm_campaign)
            AND (:verified_only = 0 OR EXISTS (
                SELECT 1 FROM raw_events rv
                WHERE rv.site_id = sessions.site_id
@@ -993,6 +1005,58 @@ const SESSION_FILTER_SQL: &str = "
                  AND rv.source IN ('hybrid', 'js')
                  AND rv.ts >= sessions.started_ts AND rv.ts <= sessions.last_ts
            ))";
+
+/// Query top HTTP 404 paths over `[from_ts, to_ts]`, optionally scoped by `filter`.
+pub fn query_error_pages(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    limit: usize,
+    filter: &ReportFilter,
+) -> rusqlite::Result<Vec<TopPage>> {
+    let sql = format!(
+        "SELECT path, COUNT(*) AS hits
+         FROM raw_events
+         WHERE site_id = :site_id
+           AND status = 404
+           AND event_name IS NULL
+           AND ts >= :from_ts AND ts <= :to_ts
+           {RAW_FILTER_SQL}
+         GROUP BY path
+         ORDER BY hits DESC
+         LIMIT :limit"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        rusqlite::named_params! {
+            ":site_id": site_id,
+            ":from_ts": from_ts,
+            ":to_ts": to_ts,
+            ":page": filter.page.as_deref(),
+            ":referrer": filter.referrer.as_deref(),
+            ":country": filter.country.as_deref(),
+            ":city": filter.city.as_deref(),
+            ":browser": filter.browser.as_deref(),
+            ":os": filter.os.as_deref(),
+            ":device": filter.device.as_deref(),
+            ":utm_source": filter.utm_source.as_deref(),
+            ":utm_campaign": filter.utm_campaign.as_deref(),
+            ":verified_only": filter.verified_only as i64,
+            ":limit": limit as i64,
+        },
+        |r| {
+            Ok(TopPage {
+                path: r.get(0)?,
+                pageviews: r.get(1)?,
+                hybrid_views: 0,
+                js_only_views: 0,
+                server_only_views: 0,
+            })
+        },
+    )?;
+    rows.collect()
+}
 
 pub fn query_session_stats(
     conn: &Connection,
@@ -1025,6 +1089,8 @@ pub fn query_session_stats(
             ":browser": filter.browser.as_deref(),
             ":os": filter.os.as_deref(),
             ":device": filter.device.as_deref(),
+            ":utm_source": filter.utm_source.as_deref(),
+            ":utm_campaign": filter.utm_campaign.as_deref(),
             ":verified_only": filter.verified_only as i64,
         },
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -1064,6 +1130,8 @@ pub fn query_session_stats(
                 ":browser": filter.browser.as_deref(),
                 ":os": filter.os.as_deref(),
                 ":device": filter.device.as_deref(),
+                ":utm_source": filter.utm_source.as_deref(),
+                ":utm_campaign": filter.utm_campaign.as_deref(),
                 ":verified_only": filter.verified_only as i64,
                 ":limit": limit as i64,
             },
@@ -1141,6 +1209,7 @@ pub fn query_site_report_filtered(
             sessions,
             timeseries: query_timeseries(conn, site_id, cur_from, to_ts)?,
             top_pages: query_top_pages(conn, site_id, cur_from, to_ts, limit)?,
+            error_pages: query_error_pages(conn, site_id, cur_from, to_ts, limit, filter)?,
             top_referrers: query_top_referrers(conn, site_id, cur_from, to_ts, limit)?,
             ai_crawlers: query_ai_crawlers(conn, site_id, cur_from, to_ts, limit)?,
             top_events: query_top_events(conn, site_id, cur_from, to_ts, limit)?,
@@ -1211,6 +1280,8 @@ pub fn query_site_report_filtered(
                 ":browser": filter.browser.as_deref(),
                 ":os": filter.os.as_deref(),
                 ":device": filter.device.as_deref(),
+                ":utm_source": filter.utm_source.as_deref(),
+                ":utm_campaign": filter.utm_campaign.as_deref(),
                 ":verified_only": filter.verified_only as i64,
             },
             |r| {
@@ -1271,6 +1342,8 @@ pub fn query_site_report_filtered(
                     ":browser": filter.browser.as_deref(),
                     ":os": filter.os.as_deref(),
                     ":device": filter.device.as_deref(),
+                    ":utm_source": filter.utm_source.as_deref(),
+                    ":utm_campaign": filter.utm_campaign.as_deref(),
                     ":verified_only": filter.verified_only as i64,
                 },
                 |r| {
@@ -1312,6 +1385,8 @@ pub fn query_site_report_filtered(
                 ":browser": filter.browser.as_deref(),
                 ":os": filter.os.as_deref(),
                 ":device": filter.device.as_deref(),
+                ":utm_source": filter.utm_source.as_deref(),
+                ":utm_campaign": filter.utm_campaign.as_deref(),
                 ":verified_only": filter.verified_only as i64,
                 ":limit": limit as i64,
             },
@@ -1352,6 +1427,8 @@ pub fn query_site_report_filtered(
                 ":browser": filter.browser.as_deref(),
                 ":os": filter.os.as_deref(),
                 ":device": filter.device.as_deref(),
+                ":utm_source": filter.utm_source.as_deref(),
+                ":utm_campaign": filter.utm_campaign.as_deref(),
                 ":verified_only": filter.verified_only as i64,
                 ":limit": limit as i64,
             },
@@ -1391,6 +1468,8 @@ pub fn query_site_report_filtered(
                 ":browser": filter.browser.as_deref(),
                 ":os": filter.os.as_deref(),
                 ":device": filter.device.as_deref(),
+                ":utm_source": filter.utm_source.as_deref(),
+                ":utm_campaign": filter.utm_campaign.as_deref(),
                 ":verified_only": filter.verified_only as i64,
                 ":limit": limit as i64,
             },
@@ -1428,6 +1507,8 @@ pub fn query_site_report_filtered(
                 ":browser": filter.browser.as_deref(),
                 ":os": filter.os.as_deref(),
                 ":device": filter.device.as_deref(),
+                ":utm_source": filter.utm_source.as_deref(),
+                ":utm_campaign": filter.utm_campaign.as_deref(),
                 ":verified_only": filter.verified_only as i64,
                 ":limit": limit as i64,
             },
@@ -1467,6 +1548,8 @@ pub fn query_site_report_filtered(
                 ":browser": filter.browser.as_deref(),
                 ":os": filter.os.as_deref(),
                 ":device": filter.device.as_deref(),
+                ":utm_source": filter.utm_source.as_deref(),
+                ":utm_campaign": filter.utm_campaign.as_deref(),
                 ":verified_only": filter.verified_only as i64,
                 ":limit": limit as i64,
             },
@@ -1483,6 +1566,51 @@ pub fn query_site_report_filtered(
     let browsers = query_session_client("browser")?;
     let operating_systems = query_session_client("os")?;
     let devices = query_session_client("device")?;
+    let error_pages = query_error_pages(conn, site_id, q_from, to_ts, limit, filter)?;
+
+    let campaigns = if campaigns.is_empty() && filter.has_drilldown() {
+        let camp_sql = format!(
+            "SELECT COALESCE(utm_source, ''), COALESCE(utm_medium, ''), COALESCE(utm_campaign, ''), COUNT(*) AS total
+             FROM sessions
+             WHERE site_id = :site_id
+               AND (COALESCE(utm_source, '') != '' OR COALESCE(utm_medium, '') != '' OR COALESCE(utm_campaign, '') != '')
+               AND started_ts >= :from_ts AND started_ts <= :to_ts
+               {SESSION_FILTER_SQL}
+             GROUP BY utm_source, utm_medium, utm_campaign
+             ORDER BY total DESC
+             LIMIT :limit"
+        );
+        let mut camp_stmt = conn.prepare(&camp_sql)?;
+        let rows = camp_stmt.query_map(
+            rusqlite::named_params! {
+                ":site_id": site_id,
+                ":from_ts": q_from,
+                ":to_ts": to_ts,
+                ":page": filter.page.as_deref(),
+                ":referrer": filter.referrer.as_deref(),
+                ":country": filter.country.as_deref(),
+                ":city": filter.city.as_deref(),
+                ":browser": filter.browser.as_deref(),
+                ":os": filter.os.as_deref(),
+                ":device": filter.device.as_deref(),
+                ":utm_source": filter.utm_source.as_deref(),
+                ":utm_campaign": filter.utm_campaign.as_deref(),
+                ":verified_only": filter.verified_only as i64,
+                ":limit": limit as i64,
+            },
+            |r| {
+                Ok(CampaignStat {
+                    utm_source: r.get(0)?,
+                    utm_medium: r.get(1)?,
+                    utm_campaign: r.get(2)?,
+                    hits: r.get(3)?,
+                })
+            },
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        campaigns
+    };
 
     Ok(SiteReport {
         overview,
@@ -1491,6 +1619,7 @@ pub fn query_site_report_filtered(
         sessions,
         timeseries,
         top_pages,
+        error_pages,
         top_referrers,
         ai_crawlers,
         top_events,
@@ -1810,6 +1939,8 @@ pub fn query_goals(
                     ":browser": filter.browser.as_deref(),
                     ":os": filter.os.as_deref(),
                     ":device": filter.device.as_deref(),
+                    ":utm_source": filter.utm_source.as_deref(),
+                    ":utm_campaign": filter.utm_campaign.as_deref(),
                     ":verified_only": filter.verified_only as i64,
                 },
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1846,6 +1977,8 @@ pub fn query_goals(
                     ":browser": filter.browser.as_deref(),
                     ":os": filter.os.as_deref(),
                     ":device": filter.device.as_deref(),
+                    ":utm_source": filter.utm_source.as_deref(),
+                    ":utm_campaign": filter.utm_campaign.as_deref(),
                     ":verified_only": filter.verified_only as i64,
                 },
                 |r| Ok((r.get(0)?, r.get(1)?)),

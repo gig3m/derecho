@@ -587,6 +587,8 @@ pub async fn handle_mcp(
                             browser: opt_str("browser"),
                             os: opt_str("os"),
                             device: opt_str("device"),
+                            utm_source: opt_str("utm_source"),
+                            utm_campaign: opt_str("utm_campaign"),
                             verified_only: args
                                 .get("verified_only")
                                 .and_then(Value::as_bool)

@@ -91,6 +91,51 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub fn list_site_goals(
+        &self,
+        site_id: &str,
+    ) -> Result<Vec<crate::config::GoalConfig>, StorageError> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, event, path FROM db_goals WHERE site_id = ?1 ORDER BY created_ts ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([site_id], |r| {
+            Ok(crate::config::GoalConfig {
+                name: r.get(0)?,
+                event: r.get(1)?,
+                path: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn upsert_site_goal(
+        &self,
+        site_id: &str,
+        name: &str,
+        event: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let conn = self.open_write_conn()?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO db_goals (site_id, name, event, path, created_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(site_id, name) DO UPDATE SET event = excluded.event, path = excluded.path",
+            rusqlite::params![site_id, name, event, path, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_site_goal(&self, site_id: &str, name: &str) -> Result<(), StorageError> {
+        let conn = self.open_write_conn()?;
+        conn.execute(
+            "DELETE FROM db_goals WHERE site_id = ?1 AND name = ?2",
+            rusqlite::params![site_id, name],
+        )?;
+        Ok(())
+    }
+
     pub fn list_kv_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, StorageError> {
         let conn = self.read_conn()?;
         let pattern = format!("{prefix}%");
