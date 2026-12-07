@@ -19,3 +19,10 @@ cargo test --workspace
 - **No raw IPs persisted:** Visitor identity is `SHA-256(daily_salt || site_id || ip || user_agent)` truncated to 16 bytes. Daily salts rotate every UTC day; only today's and yesterday's salts are persisted short-term in `kv_settings` (surviving mid-day restarts) and purged automatically after rotation.
 - **Bounded resources:** Bounded `mpsc` channels on server, bounded local SQLite spool on agent (drops oldest on overflow), max body limits on public ingest endpoints.
 - **Agent-native CLI:** `doctor`, `status`, and `query` support `--json` with deterministic exit codes.
+
+## Sibling Surfaces (Check Before Calling a Change Done)
+Derecho spans three repos; keep shared invariants in sync without bloating the OSS binary:
+- `derecho` (this repo): OSS binary (`agent`/`server`/`standalone`), `derecho-core`, embedded vanilla HTML/JS UI.
+- `../derecho-cloud`: Hosted control plane (Laravel-Rust + Inertia/React). Depends on `derecho-core`. If you change wire types, queries, `d.js`, or chart/data-shaping semantics here, check `derecho-cloud` (`SiteReport.tsx`, `SiteSlice.tsx`, `analytics/engine.rs`).
+- `../derecho.dev`: Marketing site, docs, `llms.txt`, and Cloudflare Worker edge bridge (`worker/index.js`). If you change CLI flags, measurements, `/ingest/v1/*`, `visitor_hash`, or `classify.rs` (AI crawlers/bots/referrals), check `derecho.dev` docs, `llms.txt`, and `worker/index.js`.
+- **Parity rule:** Pure data-correctness fixes belong in `derecho-core` (~0 KB binary cost). UI polish is intentionally divergent (OSS stays lightweight; Cloud gets richer UX).
