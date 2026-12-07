@@ -248,10 +248,19 @@ async fn e2e_agent_tails_caddy_log_ships_zstd_batch_and_dedups_with_js_beacon() 
         .unwrap();
     assert_eq!(unauth_dash.status(), 401);
 
-    let dash = client
+    // Query-string `&token=` auth is rejected (prevents proxy-log & Referer leaks).
+    let query_tok_dash = client
         .get(format!(
             "{base_url}/?site=default&hours=24&token=secret-admin-token"
         ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query_tok_dash.status(), 401);
+
+    let dash = client
+        .get(format!("{base_url}/?site=default&hours=24"))
+        .header(AUTHORIZATION, "Bearer secret-admin-token")
         .send()
         .await
         .unwrap();

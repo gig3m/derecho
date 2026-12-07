@@ -27,7 +27,7 @@
 ## Why `derecho`?
 
 1. **Runs right beside your website — no extra VPS.**
-   Plausible self-hosted requires Elixir + ClickHouse + Postgres (~2+ GB RAM). Umami requires Node.js + Postgres (~300–500+ MB RAM). `derecho` is a single static musl binary (~7.8 MB) with embedded WAL SQLite and `mmap` auto-updating GeoIP/ASN that runs at **~6–10 MiB RSS** on the exact same $4–$10 box already serving your site — or scales into a multi-server fleet (`agent` + `server`) using the exact same binary.
+   Plausible self-hosted requires Elixir + ClickHouse + Postgres (~2+ GB RAM). Umami requires Node.js + Postgres (~300–500+ MB RAM). `derecho` is a single static musl binary (~8.5 MB) with embedded WAL SQLite and `mmap` auto-updating GeoIP/ASN that runs at **~8–10 MiB RSS** on the exact same $4–$10 box already serving your site — or scales into a multi-server fleet (`agent` + `server`) using the exact same binary.
 2. **Built for the AI-native developer.**
    - **Day-1 (Install):** Copy-paste one prompt from [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) into Claude Code, Codex, Antigravity, or Cursor. Every step has deterministic JSON verification (`derecho doctor --json`, `derecho test-hit --json`, `POST /api/v1/probe`).
    - **Day-2 (Zero SSH):** Keep boot and auth config strictly read-only in `server.toml`, while adding sites, conversion goals, Discord/HMAC webhooks, and one-time password setup links live via **14 MCP tools** (`POST /mcp`) or `/settings` — zero SSH, zero restarts.
@@ -181,4 +181,4 @@ cargo build --release --bins
 
 ## License
 
-Dual-licensed: open source under **AGPL-3.0-only** (see [LICENSE](LICENSE)) — single-player self-hosted is free forever. Commercial / Hosted Cloud (multiplayer & client sharing) coming soon.
+Licensed under **AGPL-3.0-only** (see [LICENSE](LICENSE)) — self-hosted is free and open source. Commercial licensing and hosted cloud inquiries are welcome as the managed offering rolls out.

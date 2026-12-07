@@ -475,7 +475,7 @@ pub async fn handle_login(
 pub(crate) fn authorize_dashboard(
     state: &AppState,
     headers: &HeaderMap,
-    query_token: Option<&str>,
+    _query_token: Option<&str>,
 ) -> bool {
     if !state.has_dashboard_auth() {
         return true;
@@ -488,11 +488,6 @@ pub(crate) fn authorize_dashboard(
             .and_then(|v| v.strip_prefix("Bearer "))
             && constant_time_eq(auth.as_bytes(), state.config.server.admin_token.as_bytes())
         {
-            return true;
-        }
-        if query_token.is_some_and(|t| {
-            constant_time_eq(t.as_bytes(), state.config.server.admin_token.as_bytes())
-        }) {
             return true;
         }
         if cookie_value(headers, "derecho_token").is_some_and(|t| {
@@ -721,19 +716,11 @@ pub async fn handle_logout() -> Response {
 }
 
 fn finish_html_response(
-    state: &AppState,
-    headers: &HeaderMap,
-    query_token: Option<&str>,
+    _state: &AppState,
+    _headers: &HeaderMap,
+    _query_token: Option<&str>,
     html: String,
 ) -> Response {
-    let has_tok = !state.config.server.admin_token.is_empty();
-    if let Some(tok) = query_token
-        && has_tok
-        && constant_time_eq(tok.as_bytes(), state.config.server.admin_token.as_bytes())
-    {
-        let cookie = build_session_cookie(state, headers);
-        return (StatusCode::OK, [(header::SET_COOKIE, cookie)], Html(html)).into_response();
-    }
     Html(html).into_response()
 }
 

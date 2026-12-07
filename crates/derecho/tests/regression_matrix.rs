@@ -990,9 +990,24 @@ async fn regression_9_overview_hybrid_badge_and_kpi_slice_pages() {
     ]));
     store.writer().flush_blocking();
 
+    // Query-string `?token=` auth is rejected (prevents proxy-log & Referer leaks).
+    let query_tok_html = client
+        .get(format!("{base}/?token=adm_test"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !query_tok_html.contains(">Hybrid<"),
+        "?token= query auth must not authenticate dashboard"
+    );
+
     // Overview shows clean "Hybrid" mode badge (not "Verified 50%").
     let ov_html = client
-        .get(format!("{base}/?token=adm_test"))
+        .get(format!("{base}/"))
+        .header("Authorization", "Bearer adm_test")
         .send()
         .await
         .unwrap()
@@ -1018,13 +1033,15 @@ async fn regression_9_overview_hybrid_badge_and_kpi_slice_pages() {
 
     // Unknown slice & unknown site return 404.
     let bad_slice = client
-        .get(format!("{base}/sites/myblog/nope?token=adm_test"))
+        .get(format!("{base}/sites/myblog/nope"))
+        .header("Authorization", "Bearer adm_test")
         .send()
         .await
         .unwrap();
     assert_eq!(bad_slice.status(), reqwest::StatusCode::NOT_FOUND);
     let bad_site = client
-        .get(format!("{base}/sites/missing/pageviews?token=adm_test"))
+        .get(format!("{base}/sites/missing/pageviews"))
+        .header("Authorization", "Bearer adm_test")
         .send()
         .await
         .unwrap();
@@ -1039,9 +1056,8 @@ async fn regression_9_overview_hybrid_badge_and_kpi_slice_pages() {
         ("requests", "/wp-login.php"),
     ] {
         let resp = client
-            .get(format!(
-                "{base}/sites/myblog/{slug}?hours=24&token=adm_test"
-            ))
+            .get(format!("{base}/sites/myblog/{slug}?hours=24"))
+            .header("Authorization", "Bearer adm_test")
             .send()
             .await
             .unwrap();

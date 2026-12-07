@@ -312,6 +312,24 @@ fn prune_old_raw_events(conn: &Connection, retention_days: u32) -> rusqlite::Res
         "DELETE FROM daily_visitors WHERE day < ?1",
         [visitor_cutoff_day],
     )?;
+    // Prune hourly rollup tables older than at least 3 years (1095 days, or 2x retention_days)
+    // so long-running standalone instances stay bounded without losing multi-year comparisons.
+    let rollup_days = (retention_days as i64).saturating_mul(2).max(1095);
+    let rollup_cutoff_hour = now - rollup_days * 86_400;
+    for table in [
+        "stats_hourly",
+        "stats_referrers_hourly",
+        "stats_ai_crawlers_hourly",
+        "stats_bots_hourly",
+        "stats_geo_hourly",
+        "stats_events_hourly",
+        "stats_geo_locations_hourly",
+        "stats_clients_hourly",
+        "stats_campaigns_hourly",
+    ] {
+        let sql = format!("DELETE FROM {table} WHERE hour_ts < ?1");
+        conn.execute(&sql, [rollup_cutoff_hour])?;
+    }
     Ok(deleted)
 }
 
@@ -619,4 +637,52 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::migrations::apply_migrations;
+
+    #[test]
+    fn prune_old_raw_events_also_prunes_old_hourly_rollups() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_migrations(&conn).unwrap();
+
+        let now = Utc::now().timestamp();
+        let old_hour = now - 1200 * 86_400; // > 1095 days
+        let recent_hour = now - 30 * 86_400; // within 1095 days
+
+        conn.execute(
+            "INSERT INTO stats_hourly (site_id, hour_ts, path, pageviews) VALUES ('s', ?1, '/', 5)",
+            [old_hour],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stats_hourly (site_id, hour_ts, path, pageviews) VALUES ('s', ?1, '/', 9)",
+            [recent_hour],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stats_ai_crawlers_hourly (site_id, hour_ts, bot_name, status_class, hits) VALUES ('s', ?1, 'GPTBot', 200, 3)",
+            [old_hour],
+        )
+        .unwrap();
+
+        prune_old_raw_events(&conn, 90).unwrap();
+
+        let hourly_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stats_hourly", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(hourly_count, 1, "old stats_hourly row should be pruned");
+        let ai_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stats_ai_crawlers_hourly", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            ai_count, 0,
+            "old stats_ai_crawlers_hourly row should be pruned"
+        );
+    }
 }

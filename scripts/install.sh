@@ -57,8 +57,11 @@ if command -v sha256sum >/dev/null 2>&1; then
   (cd "$TMP_DIR" && sha256sum -c "${ARTIFACT}.sha256")
 elif command -v shasum >/dev/null 2>&1; then
   (cd "$TMP_DIR" && shasum -a 256 -c "${ARTIFACT}.sha256")
+elif [ "${DERECHO_SKIP_CHECKSUM:-0}" = "1" ]; then
+  echo "warning: sha256sum/shasum not found; DERECHO_SKIP_CHECKSUM=1 set, skipping checksum check" >&2
 else
-  echo "warning: sha256sum/shasum not found; skipping checksum check" >&2
+  echo "error: sha256sum or shasum is required to verify download integrity (set DERECHO_SKIP_CHECKSUM=1 to override)" >&2
+  exit 1
 fi
 
 if command -v minisign >/dev/null 2>&1; then

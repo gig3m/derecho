@@ -411,9 +411,46 @@ fn run_init(path: &Path, mode: InitMode, force: bool) -> anyhow::Result<()> {
     }
 
     let rendered = toml::to_string_pretty(&cfg)?;
-    std::fs::write(path, rendered)?;
-    println!("Wrote {} (mode: {:?})", path.display(), cfg.mode);
+    write_secret_file(path, rendered.as_bytes())?;
+    println!(
+        "Wrote {} (mode: {:?}, permissions: 0600)",
+        path.display(),
+        cfg.mode
+    );
     Ok(())
+}
+
+fn write_secret_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents)?;
+    Ok(())
+}
+
+fn is_loopback_bind(bind: &str) -> bool {
+    if let Ok(sock) = bind.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = bind
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+        .unwrap_or(bind);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 async fn run_hub(cfg: Config, with_local_tailers: bool) -> anyhow::Result<()> {
@@ -468,6 +505,24 @@ async fn run_hub(cfg: Config, with_local_tailers: bool) -> anyhow::Result<()> {
     }
     derecho::updater::spawn_ai_bot_ip_refresher();
 
+    let db_pw_hash = store
+        .get_kv_setting(derecho_core::auth::KV_ADMIN_PASSWORD_HASH)
+        .ok()
+        .flatten();
+    let password_store = Arc::new(derecho_core::auth::PasswordStore::new(
+        Some(cfg.server.admin_password_hash.clone()),
+        db_pw_hash,
+    ));
+
+    let has_dashboard_auth =
+        !cfg.server.admin_token.is_empty() || password_store.effective_hash().is_some();
+    if !has_dashboard_auth && !is_loopback_bind(&cfg.server.bind) {
+        anyhow::bail!(
+            "refusing to bind non-loopback address '{}' with empty admin_token and no dashboard password; configure admin_token or admin_password_hash, or bind to 127.0.0.1",
+            cfg.server.bind
+        );
+    }
+
     let catalog = derecho_core::catalog::RuntimeCatalog::load(&cfg, store.clone())?;
 
     if with_local_tailers && !cfg.agent.sources.is_empty() {
@@ -498,15 +553,6 @@ async fn run_hub(cfg: Config, with_local_tailers: bool) -> anyhow::Result<()> {
         store.clone(),
         webhooks.clone(),
     );
-
-    let db_pw_hash = store
-        .get_kv_setting(derecho_core::auth::KV_ADMIN_PASSWORD_HASH)
-        .ok()
-        .flatten();
-    let password_store = Arc::new(derecho_core::auth::PasswordStore::new(
-        Some(cfg.server.admin_password_hash.clone()),
-        db_pw_hash,
-    ));
 
     let state = AppState {
         config: cfg,
@@ -748,4 +794,37 @@ fn read_password_tty() -> anyhow::Result<String> {
     std::io::stdin().read_line(&mut line)?;
     eprintln!();
     Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_bind_detection() {
+        assert!(is_loopback_bind("127.0.0.1:8090"));
+        assert!(is_loopback_bind("127.0.0.1:0"));
+        assert!(is_loopback_bind("[::1]:8090"));
+        assert!(is_loopback_bind("localhost:8090"));
+        assert!(!is_loopback_bind("0.0.0.0:8090"));
+        assert!(!is_loopback_bind("[::]:8090"));
+        assert!(!is_loopback_bind("10.0.0.5:8090"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_file_sets_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("derecho-perm-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("server.toml");
+        // Pre-create with 0644 to verify overwrite tightens permissions too.
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_secret_file(&path, b"admin_token = 'secret'\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
