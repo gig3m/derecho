@@ -35,7 +35,7 @@
    JS-only trackers miss ad-blocked browsers and are blind to AI crawlers. Raw log analyzers count every scraper and cloud probe as a "visitor." Because `derecho` sits right beside Nginx/Caddy, it brings both layers together cleanly:
    - **Pageviews, Visitors & Sessions** are strictly **browser-verified** (confirmed by an optional **846-byte** `fetch keepalive` beacon that survives Ghostery and EasyPrivacy).
    - **Log requests** are tracked separately and split into `unverified` vs. `automated` via offline ASN datacenter filtering and SPA-safe burst-scanner detection.
-   - **AI crawlers** (`GPTBot`, `OAI-SearchBot`, `ChatGPT-User`, `ClaudeBot`, `PerplexityBot`, `Perplexity-User`, etc.) are **verified against 454+ daily-synced official IP CIDRs** to flag spoofed User-Agents, alongside first-class **AI answer-engine referrals**.
+   - **AI crawlers** (`GPTBot`, `OAI-SearchBot`, `ChatGPT-User`, `PerplexityBot`, `Perplexity-User`) are **verified against daily-synced official IP CIDRs** to flag spoofed User-Agents (with Anthropic's published IP ranges checked without false-positive spoofing), alongside first-class **AI answer-engine referrals**.
    - **Privacy by architecture:** cookieless ephemeral daily salts rotated at UTC midnight, and in first-party agent mode (`agent.listen`), **raw visitor IPs never leave your web server**.
 
 ---
@@ -44,11 +44,11 @@
 
 | Capability | **`derecho`** | **Plausible (Self-Hosted)** | **Umami** | **GA4** | **GoAccess** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Runtime Footprint** | **1 binary (~7.8 MB), ~6–10 MiB RAM** | Elixir + ClickHouse + Postgres (~2+ GB RAM) | Node.js + Postgres (~300+ MB RAM) | SaaS (heavy JS) | CLI / log parser |
+| **Runtime Footprint** | **1 binary (~8.5 MB), ~8–10 MiB RAM** | Elixir + ClickHouse + Postgres (~2+ GB RAM) | Node.js + Postgres (~300+ MB RAM) | SaaS (heavy JS) | CLI / log parser |
 | **Needs Its Own VPS?** | **No** — runs beside your site | Usually yes | Usually yes | SaaS | No |
 | **JS Beacon Size** | **846 bytes** (optional, first-party `/_d.js`) | ~1–2 KB | ~2 KB | ~45+ KB | None |
 | **Complete Browser + Server + AI Split** | **Yes** (5 collection vectors) | JS-only | JS-only | JS-only | Logs-only |
-| **AI Crawler Verification (Live CIDRs)** | **Yes** (454+ live CIDRs, flags spoofs) | No | No | No | No |
+| **AI Crawler Verification (Live CIDRs)** | **Yes** (OpenAI & Perplexity daily-synced, flags spoofs) | No | No | No | No |
 | **Built-in MCP Server** | **Yes (14 read + write tools)** | No | Read-only | No | No |
 | **Auto-Updating Offline GeoIP + ASN** | **Yes (zero-restart hot swap)** | Manual / MaxMind key | Manual | N/A | Manual |
 | **Cookie Banner Required** | **No** | No | No | Yes | No |

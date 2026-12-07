@@ -635,6 +635,8 @@ fn enqueue_client_hit(
         }
     }
 
-    state.store.writer().try_send_events(vec![ev]);
+    if !state.store.writer().try_send_events(vec![ev]) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     StatusCode::ACCEPTED.into_response()
 }
