@@ -205,9 +205,81 @@
     });
   });
 
-  // 3c. Cross-property mini sparklines
+  // 3c. Cross-property mini sparklines + continuous time-bucket densification
   const getVar = (name) =>
     getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+  function localDayStartSec(tsSec) {
+    const d = new Date(tsSec * 1000);
+    d.setHours(0, 0, 0, 0);
+    return Math.floor(d.getTime() / 1000);
+  }
+
+  function densifySeries(rawPoints, hours) {
+    if (!Array.isArray(rawPoints) || !rawPoints.length) return [];
+    const spanHours = Number(hours) || 24;
+    const nowSec = Math.floor(Date.now() / 1000);
+    let maxTs = 0;
+    for (const p of rawPoints) {
+      if (p.hour_ts > maxTs) maxTs = p.hour_ts;
+    }
+    const anchorSec = Math.max(nowSec, maxTs);
+
+    if (spanHours <= 48) {
+      const endHour = Math.floor(anchorSec / 3600) * 3600;
+      const startHour = endHour - spanHours * 3600;
+      const byHour = new Map();
+      for (const pt of rawPoints) {
+        const h = Math.floor(pt.hour_ts / 3600) * 3600;
+        const prev = byHour.get(h);
+        if (prev) {
+          prev.pageviews = (prev.pageviews || 0) + (pt.pageviews || 0);
+          prev.ai_crawler_hits = (prev.ai_crawler_hits || 0) + (pt.ai_crawler_hits || 0);
+          prev.bot_hits = (prev.bot_hits || 0) + (pt.bot_hits || 0);
+        } else {
+          byHour.set(h, {
+            hour_ts: h,
+            pageviews: pt.pageviews || 0,
+            ai_crawler_hits: pt.ai_crawler_hits || 0,
+            bot_hits: pt.bot_hits || 0,
+          });
+        }
+      }
+      const dense = [];
+      for (let h = startHour; h <= endHour; h += 3600) {
+        dense.push(byHour.get(h) || { hour_ts: h, pageviews: 0, ai_crawler_hits: 0, bot_hits: 0 });
+      }
+      return dense;
+    }
+
+    const days = Math.max(2, Math.round(spanHours / 24));
+    const endDate = new Date(localDayStartSec(anchorSec) * 1000);
+    const byDay = new Map();
+    for (const pt of rawPoints) {
+      const dayTs = localDayStartSec(pt.hour_ts);
+      const prev = byDay.get(dayTs);
+      if (prev) {
+        prev.pageviews = (prev.pageviews || 0) + (pt.pageviews || 0);
+        prev.ai_crawler_hits = (prev.ai_crawler_hits || 0) + (pt.ai_crawler_hits || 0);
+        prev.bot_hits = (prev.bot_hits || 0) + (pt.bot_hits || 0);
+      } else {
+        byDay.set(dayTs, {
+          hour_ts: dayTs,
+          pageviews: pt.pageviews || 0,
+          ai_crawler_hits: pt.ai_crawler_hits || 0,
+          bot_hits: pt.bot_hits || 0,
+        });
+      }
+    }
+    const dense = [];
+    for (let i = days - 1; i >= 0; i--) {
+      const d = new Date(endDate);
+      d.setDate(endDate.getDate() - i);
+      const dayTs = Math.floor(d.getTime() / 1000);
+      dense.push(byDay.get(dayTs) || { hour_ts: dayTs, pageviews: 0, ai_crawler_hits: 0, bot_hits: 0 });
+    }
+    return dense;
+  }
 
   function renderSparklines() {
     const canvases = document.querySelectorAll("canvas.sparkline");
@@ -221,7 +293,8 @@
     const borderColor = getVar("--border") || "#c7cbd3";
 
     canvases.forEach((cv) => {
-      const pts = JSON.parse(cv.dataset.series || "[]");
+      const rawPts = JSON.parse(cv.dataset.series || "[]");
+      const pts = densifySeries(rawPts, cv.dataset.hours);
       const isReq = cv.dataset.mode === "requests";
       const primaryColor = isReq ? reqColor : humanColor;
       const primaryFill = isReq ? reqFill : humanFill;
@@ -291,31 +364,38 @@
   renderSparklines();
   window.addEventListener("resize", renderSparklines);
 
-  // 4. Interactive hourly traffic canvas chart
+  // 4. Interactive traffic canvas chart (hourly for <=48h, daily for 7d/30d/90d)
   const canvas = document.getElementById("ts-chart");
   const tooltip = document.getElementById("chart-tooltip");
   if (!canvas) return;
-  const data = JSON.parse(canvas.dataset.series || "[]");
+  const chartHours = Number(canvas.dataset.hours || "24") || 24;
+  const isDaily = chartHours > 48;
+  const data = densifySeries(JSON.parse(canvas.dataset.series || "[]"), chartHours);
   if (!data.length) return;
 
   const axisFmt =
     typeof Intl !== "undefined" && Intl.DateTimeFormat
-      ? new Intl.DateTimeFormat(undefined, {
-          month: "short",
-          day: "numeric",
-          hour: "numeric",
-          minute: "2-digit",
-        })
+      ? new Intl.DateTimeFormat(
+          undefined,
+          isDaily
+            ? { month: "short", day: "numeric" }
+            : { hour: "2-digit", minute: "2-digit", hour12: false }
+        )
       : null;
   const tipFmt =
     typeof Intl !== "undefined" && Intl.DateTimeFormat
-      ? new Intl.DateTimeFormat(undefined, {
-          month: "short",
-          day: "numeric",
-          hour: "numeric",
-          minute: "2-digit",
-          timeZoneName: "short",
-        })
+      ? new Intl.DateTimeFormat(
+          undefined,
+          isDaily
+            ? { month: "short", day: "numeric", year: "numeric" }
+            : {
+                month: "short",
+                day: "numeric",
+                hour: "numeric",
+                minute: "2-digit",
+                timeZoneName: "short",
+              }
+        )
       : null;
   const fmtAxis = (ts) => {
     const d = new Date(ts * 1000);

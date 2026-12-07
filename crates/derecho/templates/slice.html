@@ -98,7 +98,7 @@
         <p class="empty">No {{ slice_title }} recorded in this time window yet.</p>
         {% else %}
         <div class="chart-wrap">
-          <canvas id="ts-chart" data-single="true" data-mode="{{ chart_mode }}" data-tone="{{ chart_tone }}" data-primary-label="{{ chart_label }}" data-series="{{ timeseries_json }}"></canvas>
+          <canvas id="ts-chart" data-hours="{{ hours }}" data-single="true" data-mode="{{ chart_mode }}" data-tone="{{ chart_tone }}" data-primary-label="{{ chart_label }}" data-series="{{ timeseries_json }}"></canvas>
           <div id="chart-tooltip" class="chart-tooltip" role="status" aria-live="polite"></div>
         </div>
         {% endif %}

@@ -173,7 +173,7 @@
           </div>
 
           <div class="site-card-spark">
-            <canvas class="sparkline" data-mode="{% if card.has_browser_data %}visits{% else %}requests{% endif %}" data-series="{{ card.timeseries_json }}" aria-hidden="true"></canvas>
+            <canvas class="sparkline" data-hours="{{ hours }}" data-mode="{% if card.has_browser_data %}visits{% else %}requests{% endif %}" data-series="{{ card.timeseries_json }}" aria-hidden="true"></canvas>
           </div>
         </a>
         {% endfor %}
