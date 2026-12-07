@@ -154,6 +154,20 @@ pub struct AgentSitesPayload {
     pub sites: Vec<AgentSiteSyncItem>,
 }
 
+/// Returns true for event-driven serverless/edge bridges (Cloudflare Workers/Pages,
+/// Vercel Edge Middleware, Netlify Edge Functions) that only execute on incoming requests
+/// rather than sending periodic daemon heartbeats.
+pub fn is_edge_agent(agent_id: &str, version: &str) -> bool {
+    agent_id.starts_with("cf-worker:")
+        || agent_id.starts_with("vercel-edge:")
+        || agent_id.starts_with("netlify-edge:")
+        || agent_id.starts_with("edge:")
+        || version.starts_with("cf-worker-")
+        || version.starts_with("vercel-edge-")
+        || version.starts_with("netlify-edge-")
+        || version.starts_with("edge-")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

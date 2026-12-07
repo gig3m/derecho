@@ -417,7 +417,10 @@ pub fn spawn_alert_monitor(
                 query_agents(&conn)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|a| (now - a.last_seen_ts).max(0) > AGENT_OFFLINE_SECS)
+                    .filter(|a| {
+                        !derecho_core::wire::is_edge_agent(&a.agent_id, &a.version)
+                            && (now - a.last_seen_ts).max(0) > AGENT_OFFLINE_SECS
+                    })
                     .map(|a| a.agent_id)
                     .collect()
             })
@@ -462,6 +465,9 @@ pub fn spawn_alert_monitor(
             };
 
             for a in agents {
+                if derecho_core::wire::is_edge_agent(&a.agent_id, &a.version) {
+                    continue;
+                }
                 let age = (now - a.last_seen_ts).max(0);
                 if age > AGENT_OFFLINE_SECS {
                     if offline_seen.insert(a.agent_id.clone()) {

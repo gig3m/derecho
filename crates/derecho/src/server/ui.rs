@@ -785,8 +785,11 @@ async fn render_overview(
 
     for a in &raw_agents {
         seen_agents.insert(a.agent_id.clone());
+        let edge = derecho_core::wire::is_edge_agent(&a.agent_id, &a.version);
         let age = (to_ts - a.last_seen_ts).max(0);
-        let (status, status_class) = if age > OFFLINE_SECS {
+        let (status, status_class) = if edge {
+            ("edge", "ok")
+        } else if age > OFFLINE_SECS {
             offline_agents.push(a.agent_id.clone());
             ("offline", "err")
         } else if age > STALE_SECS {
@@ -795,11 +798,11 @@ async fn render_overview(
         } else {
             ("online", "ok")
         };
-        let version_mismatch = !a.version.is_empty() && a.version != hub_version;
+        let version_mismatch = !edge && !a.version.is_empty() && a.version != hub_version;
         if version_mismatch {
             mismatch_agents.push(format!("{} (v{})", a.agent_id, a.version));
         }
-        if a.spool_depth > 0 {
+        if !edge && a.spool_depth > 0 {
             spool_agents.push(format!("{} ({})", a.agent_id, a.spool_depth));
         }
         agents_view.push(FleetAgentView {
@@ -808,6 +811,8 @@ async fn render_overview(
             status_class: status_class.to_string(),
             version: if a.version.is_empty() {
                 "—".to_string()
+            } else if edge {
+                a.version.clone()
             } else {
                 format!("v{}", a.version)
             },
@@ -958,7 +963,9 @@ async fn render_overview(
         // Agent summary for this site
         let (agent_summary, agent_last_seen, agent_state) = if let Some(first) = c.agents.first() {
             let age = (to_ts - first.last_seen_ts).max(0);
-            let st = if age > OFFLINE_SECS {
+            let st = if derecho_core::wire::is_edge_agent(&first.agent_id, &first.version) {
+                "ok"
+            } else if age > OFFLINE_SECS {
                 "err"
             } else if age > STALE_SECS {
                 "warn"
