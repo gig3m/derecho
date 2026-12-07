@@ -538,10 +538,14 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
             ])?;
 
             match ev.traffic_kind {
-                TrafficKind::Human if ev.status >= 500 => {
-                    // Human 5xx errors are persisted in `raw_events` so 5xx spike alerting
-                    // and Overview health checks can see them, without inflating pageviews,
-                    // visitors, or sessions.
+                TrafficKind::Human
+                    if ev.status >= 500
+                        || (ev.status >= 400
+                            && matches!(ev.source, EventSource::Server | EventSource::Pixel)) =>
+                {
+                    // Human 5xx errors and unverified server-only 4xx probes (e.g. /wp-login.php,
+                    // /.git/config) are persisted in `raw_events` so the 404s tab and 5xx spike
+                    // alerting can see them, without inflating pageviews, visitors, or sessions.
                 }
                 TrafficKind::Human => {
                     let js_verified =
