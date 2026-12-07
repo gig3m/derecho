@@ -5,7 +5,7 @@
 - **Schema / migration breakage:** SQLite migrations in `crates/derecho-core/src/storage/migrations.rs` must be idempotent (`CREATE TABLE/INDEX IF NOT EXISTS`) and safe on existing production tenant DBs (`org_*.db`) and live WAL databases.
 - **Privacy / PII leaks:** Never store raw client IPs. Visitor hashes must use rotating daily salts (`hash.rs`).
 - **Ingest / proxy spoofing:** `client.rs` must only trust `X-Forwarded-For` / `X-Real-IP` / `CF-Connecting-IP` from configured `TRUSTED_PROXIES`.
-- **Collector script regressions:** `crates/derecho/assets/d.js` and `packages/edge/src/core.js` (`FALLBACK_D_JS`) must stay in parity with `derecho-cloud/assets/d.js`, remain `< 1.5 KB` raw (`< 1 KB` gzip), and never throw or block page loads.
+- **Collector script regressions:** `crates/derecho/assets/d.js` and `packages/edge/src/core.js` (`FALLBACK_D_JS`) must stay in parity with `derecho-cloud/assets/d.js`, remain `< 2 KB` raw (`~1.1 KB` gzip), and never throw or block page loads.
 
 ## Risk tiers
 - **High:**

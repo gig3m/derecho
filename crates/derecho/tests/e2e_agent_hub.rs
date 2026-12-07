@@ -213,17 +213,21 @@ async fn e2e_agent_tails_caddy_log_ships_zstd_batch_and_dedups_with_js_beacon() 
     assert_eq!(report.agents[0].agent_id, "e2e-web-01");
     assert_eq!(report.agents[0].events_total, 3);
 
-    // 7. Verify collector script (<1.5 KB raw / <1 KB gzip), pixel, and embedded HTML dashboard.
+    // 7. Verify collector script (<2 KB raw / ~1 KB gzip), pixel, and embedded HTML dashboard.
     let script = client.get(format!("{base_url}/d.js")).send().await.unwrap();
     assert_eq!(script.status(), 200);
     let script_bytes = script.bytes().await.unwrap();
     assert!(
-        script_bytes.len() < 1536,
-        "d.js should be <1.5 KB raw, got {} bytes",
+        script_bytes.len() < 2048,
+        "d.js should be <2 KB raw, got {} bytes",
         script_bytes.len()
     );
     let script_text = std::str::from_utf8(&script_bytes).unwrap();
-    assert!(script_text.contains("outbound:") && script_text.contains("download:"));
+    assert!(
+        script_text.contains("outbound:")
+            && script_text.contains("download:")
+            && script_text.contains("scroll:")
+    );
 
     let pixel = client
         .get(format!("{base_url}/t.gif?s=default&p=/pixel"))
