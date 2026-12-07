@@ -1366,6 +1366,43 @@ pub fn query_site_report_filtered(
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    let geo_sql = format!(
+        "SELECT country, COUNT(*) AS total
+         FROM sessions
+         WHERE site_id = :site_id
+           AND country IS NOT NULL AND country != ''
+           AND started_ts >= :from_ts AND started_ts <= :to_ts
+           {SESSION_FILTER_SQL}
+         GROUP BY country
+         ORDER BY total DESC
+         LIMIT :limit"
+    );
+    let mut geo_stmt = conn.prepare(&geo_sql)?;
+    let geo = geo_stmt
+        .query_map(
+            rusqlite::named_params! {
+                ":site_id": site_id,
+                ":from_ts": q_from,
+                ":to_ts": to_ts,
+                ":page": filter.page.as_deref(),
+                ":referrer": filter.referrer.as_deref(),
+                ":country": filter.country.as_deref(),
+                ":city": filter.city.as_deref(),
+                ":browser": filter.browser.as_deref(),
+                ":os": filter.os.as_deref(),
+                ":device": filter.device.as_deref(),
+                ":verified_only": filter.verified_only as i64,
+                ":limit": limit as i64,
+            },
+            |r| {
+                Ok(GeoStat {
+                    country: r.get(0)?,
+                    hits: r.get(1)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
     let loc_sql = format!(
         "SELECT country, COALESCE(region, ''), COALESCE(city, ''), COUNT(*) AS total
          FROM sessions
@@ -1457,7 +1494,7 @@ pub fn query_site_report_filtered(
         top_referrers,
         ai_crawlers,
         top_events,
-        geo: vec![],
+        geo,
         geo_locations,
         browsers,
         operating_systems,
