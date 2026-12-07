@@ -136,6 +136,41 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub fn add_annotation(
+        &self,
+        site_id: &str,
+        ts: i64,
+        label: &str,
+        kind: &str,
+        note: Option<&str>,
+    ) -> Result<i64, StorageError> {
+        let conn = self.open_write_conn()?;
+        conn.execute(
+            "INSERT INTO site_annotations (site_id, ts, label, kind, note) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![site_id, ts, label, kind, note],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_annotations(
+        &self,
+        site_id: &str,
+        from_ts: i64,
+        to_ts: i64,
+    ) -> Result<Vec<query::Annotation>, StorageError> {
+        let conn = self.read_conn()?;
+        Ok(query::query_annotations(&conn, site_id, from_ts, to_ts)?)
+    }
+
+    pub fn delete_annotation(&self, site_id: &str, id: i64) -> Result<bool, StorageError> {
+        let conn = self.open_write_conn()?;
+        let changed = conn.execute(
+            "DELETE FROM site_annotations WHERE site_id = ?1 AND id = ?2",
+            rusqlite::params![site_id, id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn list_kv_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, StorageError> {
         let conn = self.read_conn()?;
         let pattern = format!("{prefix}%");
@@ -476,5 +511,32 @@ mod tests {
         assert_eq!(filtered.campaigns.len(), 1);
         assert_eq!(filtered.goals.len(), 1);
         assert_eq!(filtered.goals[0].conversions, 1);
+
+        // Annotations roundtrip & appear in auto report.
+        let ann_id = store
+            .add_annotation("s1", ts, "Deployed v0.2.3", "deploy", Some("edge worker"))
+            .unwrap();
+        let with_ann = query::query_site_report_auto(
+            &conn,
+            "s1",
+            ts - 3600,
+            ts + 3600,
+            10,
+            &query::ReportFilter::default(),
+            &goals,
+        )
+        .unwrap();
+        assert_eq!(with_ann.audience.people, 1);
+        assert_eq!(with_ann.audience.junk, 1);
+        assert_eq!(with_ann.annotations.len(), 1);
+        assert_eq!(with_ann.annotations[0].id, ann_id);
+        assert_eq!(with_ann.annotations[0].label, "Deployed v0.2.3");
+        assert!(store.delete_annotation("s1", ann_id).unwrap());
+        assert!(
+            store
+                .list_annotations("s1", ts - 3600, ts + 3600)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

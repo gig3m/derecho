@@ -238,6 +238,18 @@ const V9_SCHEMA: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_raw_events_ts ON raw_events(ts);
 "#;
 
+const V10_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS site_annotations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'deploy',
+    note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_site_annotations_site_ts ON site_annotations(site_id, ts);
+"#;
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (2, V2_SCHEMA),
     (3, V3_SCHEMA),
@@ -247,6 +259,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (7, V7_SCHEMA),
     (8, V8_SCHEMA),
     (9, V9_SCHEMA),
+    (10, V10_SCHEMA),
 ];
 
 pub fn apply_migrations(conn: &Connection) -> rusqlite::Result<()> {

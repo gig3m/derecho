@@ -318,6 +318,50 @@ impl GoalStat {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AudienceSplit {
+    pub people: i64,
+    pub assistants: i64,
+    pub crawlers: i64,
+    pub junk: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeFinding {
+    pub direction: String,
+    pub audience: String,
+    pub headline: String,
+    pub detail: String,
+    #[serde(default)]
+    pub filter_key: Option<String>,
+    #[serde(default)]
+    pub filter_val: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Annotation {
+    pub id: i64,
+    pub ts: i64,
+    pub label: String,
+    pub kind: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Returns true when an AI bot name represents an interactive user-triggered assistant
+/// fetching a page on behalf of a person (distinct from background training/indexing crawlers).
+pub fn is_user_assistant_bot(bot_name: &str) -> bool {
+    matches!(
+        bot_name,
+        "ChatGPT-User"
+            | "Claude-User"
+            | "Perplexity-User"
+            | "OAI-SearchBot"
+            | "DuckAssistBot"
+            | "MistralAI-User"
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteReport {
     pub overview: OverviewStats,
@@ -347,6 +391,12 @@ pub struct SiteReport {
     pub campaigns: Vec<CampaignStat>,
     #[serde(default)]
     pub goals: Vec<GoalStat>,
+    #[serde(default)]
+    pub audience: AudienceSplit,
+    #[serde(default)]
+    pub changes: Vec<ChangeFinding>,
+    #[serde(default)]
+    pub annotations: Vec<Annotation>,
     pub agents: Vec<AgentStatus>,
 }
 
@@ -1221,6 +1271,9 @@ pub fn query_site_report_filtered(
             devices: query_client_dimension(conn, "device", site_id, cur_from, to_ts, limit)?,
             campaigns: query_campaigns(conn, site_id, cur_from, to_ts, limit)?,
             goals: vec![],
+            audience: AudienceSplit::default(),
+            changes: vec![],
+            annotations: vec![],
             agents: query_agents_for_site(conn, site_id)?,
         });
     }
@@ -1631,8 +1684,203 @@ pub fn query_site_report_filtered(
         devices,
         campaigns,
         goals: vec![],
+        audience: AudienceSplit::default(),
+        changes: vec![],
+        annotations: vec![],
         agents: query_agents_for_site(conn, site_id)?,
     })
+}
+
+pub fn query_annotations(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+) -> rusqlite::Result<Vec<Annotation>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, ts, label, kind, note
+         FROM site_annotations
+         WHERE site_id = ?1 AND ts >= ?2 AND ts <= ?3
+         ORDER BY ts ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![site_id, from_ts, to_ts], |r| {
+        Ok(Annotation {
+            id: r.get(0)?,
+            ts: r.get(1)?,
+            label: r.get(2)?,
+            kind: r.get(3)?,
+            note: r.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn compute_audience_split(report: &SiteReport) -> AudienceSplit {
+    let mut assistants = 0i64;
+    let mut crawlers = 0i64;
+    for bot in &report.ai_crawlers {
+        if is_user_assistant_bot(&bot.bot_name) {
+            assistants += bot.hits;
+        } else {
+            crawlers += bot.hits;
+        }
+    }
+    let error_404_hits: i64 = report.error_pages.iter().map(|p| p.pageviews).sum();
+    AudienceSplit {
+        people: report.overview.pageviews,
+        assistants,
+        crawlers,
+        junk: report.overview.bot_hits + error_404_hits,
+    }
+}
+
+fn compute_change_findings(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    report: &SiteReport,
+) -> rusqlite::Result<Vec<ChangeFinding>> {
+    let window = (to_ts - from_ts).max(3600);
+    let prev_to = from_ts - 1;
+    let prev_from = from_ts - window;
+    let mut findings: Vec<(i64, ChangeFinding)> = Vec::new();
+
+    // 1. Page surges or drops compared to previous window (minimum floor = 10 views).
+    let prev_pages: std::collections::HashMap<String, i64> =
+        query_top_pages(conn, site_id, prev_from, prev_to, 50)?
+            .into_iter()
+            .map(|p| (p.path, p.pageviews))
+            .collect();
+    for p in report.top_pages.iter().take(10) {
+        let prev = *prev_pages.get(&p.path).unwrap_or(&0);
+        if p.pageviews >= 10 && prev > 0 {
+            let ratio = p.pageviews as f64 / prev as f64;
+            if ratio >= 1.6 {
+                findings.push((
+                    p.pageviews,
+                    ChangeFinding {
+                        direction: "up".into(),
+                        audience: "People".into(),
+                        headline: format!("{} has {:.1}x its usual views", p.path, ratio),
+                        detail: format!("{} views vs {} in the prior period", p.pageviews, prev),
+                        filter_key: Some("page".into()),
+                        filter_val: Some(p.path.clone()),
+                    },
+                ));
+                break;
+            } else if ratio <= 0.5 && prev >= 10 {
+                let drop_pct = ((1.0 - ratio) * 100.0).round() as i64;
+                findings.push((
+                    prev,
+                    ChangeFinding {
+                        direction: "down".into(),
+                        audience: "People".into(),
+                        headline: format!("{} is down {}%", p.path, drop_pct),
+                        detail: format!("{} views vs {} in the prior period", p.pageviews, prev),
+                        filter_key: Some("page".into()),
+                        filter_val: Some(p.path.clone()),
+                    },
+                ));
+                break;
+            }
+        }
+    }
+
+    // 2. Referrer surge (minimum floor = 5 hits).
+    let prev_refs: std::collections::HashMap<String, i64> =
+        query_top_referrers(conn, site_id, prev_from, prev_to, 30)?
+            .into_iter()
+            .map(|r| (r.referrer_host, r.hits))
+            .collect();
+    for r in report.top_referrers.iter().take(8) {
+        if r.referrer_host.is_empty() || r.referrer_host == DIRECT_REFERRER {
+            continue;
+        }
+        let prev = *prev_refs.get(&r.referrer_host).unwrap_or(&0);
+        if r.hits >= 5 && (prev == 0 || (r.hits as f64 / prev as f64) >= 1.8) {
+            let headline = if prev == 0 {
+                format!("New traffic from {}", r.referrer_host)
+            } else {
+                format!(
+                    "{} referrals up {:.1}x",
+                    r.referrer_host,
+                    r.hits as f64 / prev as f64
+                )
+            };
+            let detail = if prev == 0 {
+                format!("{} visits in this period (none previously)", r.hits)
+            } else {
+                format!("{} visits vs {} in the prior period", r.hits, prev)
+            };
+            findings.push((
+                r.hits * 2,
+                ChangeFinding {
+                    direction: "up".into(),
+                    audience: if r.ai_referral.is_some() {
+                        "Assistants".into()
+                    } else {
+                        "People".into()
+                    },
+                    headline,
+                    detail,
+                    filter_key: Some("referrer".into()),
+                    filter_val: Some(r.referrer_host.clone()),
+                },
+            ));
+            break;
+        }
+    }
+
+    // 3. User-triggered AI assistant reading activity (floor = 3 fetches).
+    let assistant_bots: Vec<&AiCrawlerStat> = report
+        .ai_crawlers
+        .iter()
+        .filter(|b| is_user_assistant_bot(&b.bot_name))
+        .collect();
+    let assistant_total: i64 = assistant_bots.iter().map(|b| b.hits).sum();
+    if assistant_total >= 3 {
+        let names = assistant_bots
+            .iter()
+            .take(3)
+            .map(|b| format!("{} ({})", b.bot_name, b.hits))
+            .collect::<Vec<_>>()
+            .join(", ");
+        findings.push((
+            assistant_total * 2,
+            ChangeFinding {
+                direction: "info".into(),
+                audience: "Assistants".into(),
+                headline: format!("AI assistants fetched {} pages for users", assistant_total),
+                detail: names,
+                filter_key: Some("metric".into()),
+                filter_val: Some("ai-crawlers".into()),
+            },
+        ));
+    }
+
+    // 4. Elevated 404 probe / broken path activity (floor = 5 hits on top 404).
+    if let Some(top_err) = report.error_pages.first()
+        && top_err.pageviews >= 5
+    {
+        findings.push((
+            top_err.pageviews,
+            ChangeFinding {
+                direction: "warn".into(),
+                audience: "Junk".into(),
+                headline: format!("{} 404 hits on {}", top_err.pageviews, top_err.path),
+                detail: format!(
+                    "{} distinct 404 path(s) excluded from human pageviews",
+                    report.error_pages.len()
+                ),
+                filter_key: Some("tab".into()),
+                filter_val: Some("errors".into()),
+            },
+        ));
+    }
+
+    findings.sort_by_key(|a| std::cmp::Reverse(a.0));
+    Ok(findings.into_iter().take(4).map(|(_, f)| f).collect())
 }
 
 /// Canonical site report entry point shared by OSS and Cloud:
@@ -1662,6 +1910,11 @@ pub fn query_site_report_auto(
             report.overview.unique_visitors,
         )?;
     }
+    report.audience = compute_audience_split(&report);
+    if !filter.has_drilldown() {
+        report.changes = compute_change_findings(conn, site_id, from_ts, to_ts, &report)?;
+    }
+    report.annotations = query_annotations(conn, site_id, from_ts, to_ts)?;
     Ok(report)
 }
 
