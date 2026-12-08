@@ -134,6 +134,18 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Re-derive verdicts for stored events inside retention using the active agent catalog
+    Reclassify {
+        /// Optional site ID to limit reclassification to a single site
+        #[arg(long)]
+        site: Option<String>,
+        /// Report how many events would move between audiences without modifying the database
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -316,6 +328,60 @@ async fn main() -> anyhow::Result<()> {
                 (!c.server.admin_token.is_empty()).then(|| c.server.admin_token.clone())
             });
             run_test_hit(&url, &site, token.as_deref(), admin_token.as_deref(), json).await?;
+        }
+        Commands::Reclassify {
+            site,
+            dry_run,
+            json,
+        } => {
+            let cfg = load_or_default(&cli.config)?;
+            if cfg.server.db_path.to_string_lossy() != ":memory:"
+                && let Some(parent) = cfg.server.db_path.parent()
+            {
+                let cache_path = if parent.as_os_str().is_empty() {
+                    std::path::PathBuf::from("agent-catalog.json")
+                } else {
+                    parent.join("agent-catalog.json")
+                };
+                let _ = derecho::updater::load_cached_catalog(&cache_path);
+            }
+            if !cfg.server.custom_agents.is_empty() {
+                derecho_core::agents::set_config_agents(cfg.server.custom_agents.clone())
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            }
+            let store = derecho_core::storage::SqliteStore::open(WriterConfig {
+                db_path: cfg.server.db_path.clone(),
+                flush_interval_ms: cfg.server.flush_interval_ms,
+                flush_batch_size: cfg.server.flush_batch_size,
+                dedup_window_secs: cfg.server.dedup_window_secs,
+                retention_days: cfg.server.retention_days,
+                rollup_retention_days: None,
+            })?;
+            let report = store
+                .writer()
+                .reclassify_blocking(derecho_core::storage::reclassify::ReclassifyOptions {
+                    site_id: site,
+                    dry_run,
+                    retention_days: cfg.server.retention_days,
+                    ..Default::default()
+                })
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let mode_tag = if report.dry_run { " (dry-run)" } else { "" };
+                println!(
+                    "Reclassified{} against catalog {}: scanned {}, changed {}, affected hours {}",
+                    mode_tag,
+                    report.target_catalog_version,
+                    report.scanned,
+                    report.changed,
+                    report.affected_hours
+                );
+                for (mv, cnt) in &report.audience_moves {
+                    println!("  {mv}: {cnt}");
+                }
+            }
         }
     }
 
@@ -542,6 +608,8 @@ async fn run_hub(cfg: Config, with_local_tailers: bool) -> anyhow::Result<()> {
         cfg.server.auto_update_catalog,
         cfg.server.catalog_url.clone(),
         catalog_cache_path,
+        Some(store.clone()),
+        cfg.server.retention_days,
     );
 
     let db_pw_hash = store

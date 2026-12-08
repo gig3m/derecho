@@ -1,5 +1,6 @@
 pub mod migrations;
 pub mod query;
+pub mod reclassify;
 pub mod writer;
 
 use crate::storage::query::SiteReport;
@@ -1062,5 +1063,209 @@ mod tests {
             overflow_hits as usize,
             100 - MAX_UNRECOGNISED_SIGNERS_PER_SITE_HOUR
         );
+    }
+
+    #[test]
+    fn reclassification_moves_past_events_rebuilds_rollups_and_is_idempotent() {
+        use crate::agents::{
+            AddressPolicy, AgentEntry, AgentRole, reset_to_builtin, set_config_agents,
+        };
+        use crate::storage::reclassify::ReclassifyOptions;
+        use crate::wire::{ClassificationBasis, SignatureStatus};
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                reset_to_builtin();
+            }
+        }
+        let _guard = ResetGuard;
+        reset_to_builtin();
+
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(WriterConfig {
+            db_path: dir.path().join("reclassify.db"),
+            flush_interval_ms: 50,
+            flush_batch_size: 100,
+            dedup_window_secs: 0,
+            retention_days: 90,
+            rollup_retention_days: None,
+        })
+        .unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let old_ts = now - 100 * 86_400; // outside 90d retention
+
+        // Seed 3 events:
+        // 1. Inside retention: Datacenter:AWS browser with ua_products containing `FutureAssist`
+        // 2. Inside retention: Unrecognised signed agent from `later-signer.example`
+        // 3. Outside retention (100d old): Datacenter:AWS browser with `FutureAssist` (must keep verdict!)
+        assert!(store.writer().try_send_events(vec![
+            IngestEvent {
+                site_id: "s1".into(),
+                ts: now - 120,
+                visitor_hash: [1; 16],
+                path: "/pricing".into(),
+                status: 200,
+                bytes: 2048,
+                traffic_kind: TrafficKind::Bot,
+                bot_name: Some("Datacenter:AWS".into()),
+                basis: Some(ClassificationBasis::Network),
+                ua_products: Some(vec![
+                    "Mozilla".into(),
+                    "Chrome".into(),
+                    "FutureAssist".into(),
+                ]),
+                source: EventSource::Server,
+                catalog_version: Some("2025-01-01.1".into()),
+                ..Default::default()
+            },
+            IngestEvent {
+                site_id: "s1".into(),
+                ts: now - 60,
+                visitor_hash: [2; 16],
+                path: "/docs".into(),
+                status: 200,
+                bytes: 1024,
+                traffic_kind: TrafficKind::Bot,
+                bot_name: Some("Unrecognised signed agent (later-signer.example)".into()),
+                basis: Some(ClassificationBasis::UnverifiedSignature),
+                signer: Some("later-signer.example".into()),
+                signature: Some(SignatureStatus::Unverified),
+                source: EventSource::Server,
+                catalog_version: Some("2025-01-01.1".into()),
+                ..Default::default()
+            },
+            IngestEvent {
+                site_id: "s1".into(),
+                ts: old_ts,
+                visitor_hash: [3; 16],
+                path: "/old".into(),
+                status: 200,
+                bytes: 512,
+                traffic_kind: TrafficKind::Bot,
+                bot_name: Some("Datacenter:AWS".into()),
+                basis: Some(ClassificationBasis::Network),
+                ua_products: Some(vec!["Mozilla".into(), "FutureAssist".into()]),
+                source: EventSource::Server,
+                catalog_version: Some("2025-01-01.1".into()),
+                ..Default::default()
+            },
+        ]));
+        store.writer().flush_blocking();
+
+        let before = store
+            .query_report("s1", now - 3600, now + 3600, 10)
+            .unwrap();
+        assert_eq!(before.overview.ai_crawler_hits, 0);
+        assert_eq!(before.overview.bot_hits, 2);
+
+        // Add `FutureAssist` (via UA token) and `LaterSigner` (via signer host) to the catalog.
+        set_config_agents(vec![
+            AgentEntry {
+                id: "future-assist".into(),
+                name: "FutureAssist".into(),
+                operator: "Future".into(),
+                role: crate::agents::AgentRole::Assistant,
+                ua_tokens: vec!["futureassist".into()],
+                signers: vec![],
+                address_feed: None,
+                fallback_cidrs: vec![],
+                address_policy: AddressPolicy::Advisory,
+                ai: None,
+            },
+            AgentEntry {
+                id: "later-signer".into(),
+                name: "LaterSigner".into(),
+                operator: "Later".into(),
+                role: crate::agents::AgentRole::Assistant,
+                ua_tokens: vec![],
+                signers: vec!["https://later-signer.example".into()],
+                address_feed: None,
+                fallback_cidrs: vec![],
+                address_policy: AddressPolicy::Advisory,
+                ai: None,
+            },
+        ])
+        .unwrap();
+
+        // 1. Dry-run reports moves without mutating DB or adding annotations.
+        let dry = store
+            .writer()
+            .reclassify_blocking(ReclassifyOptions {
+                site_id: Some("s1".into()),
+                dry_run: true,
+                retention_days: 90,
+                batch_size: 10,
+            })
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.scanned, 2);
+        assert_eq!(dry.changed, 2);
+        assert_eq!(dry.audience_moves.get("junk->assistants").copied(), Some(2));
+        assert!(
+            store
+                .list_annotations("s1", now - 3600, now + 3600)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Real run updates raw_events, rebuilds hourly rollups, and adds timeline annotation.
+        let real = store
+            .writer()
+            .reclassify_blocking(ReclassifyOptions {
+                site_id: Some("s1".into()),
+                dry_run: false,
+                retention_days: 90,
+                batch_size: 1, // exercise multi-batch pagination
+            })
+            .unwrap();
+        assert!(!real.dry_run);
+        assert_eq!(real.scanned, 2);
+        assert_eq!(real.changed, 2);
+        assert_eq!(real.affected_hours, 1);
+
+        let after = store
+            .query_report("s1", now - 3600, now + 3600, 10)
+            .unwrap();
+        assert_eq!(after.overview.ai_crawler_hits, 2);
+        assert_eq!(after.overview.bot_hits, 0);
+        assert_eq!(after.ai_crawlers.len(), 2);
+        for row in &after.ai_crawlers {
+            assert_eq!(row.basis, ClassificationBasis::Declared);
+            assert_eq!(row.declared_hits, 1);
+            assert_eq!(row.role, AgentRole::Assistant);
+        }
+
+        // Timeline annotation was recorded.
+        let anns = store
+            .list_annotations("s1", now - 3600, now + 3600)
+            .unwrap();
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anns[0].kind, "catalog");
+
+        // 3. Repeated run is a 0-row no-op (idempotent).
+        let repeat = store
+            .writer()
+            .reclassify_blocking(ReclassifyOptions {
+                site_id: Some("s1".into()),
+                dry_run: false,
+                retention_days: 90,
+                batch_size: 100,
+            })
+            .unwrap();
+        assert_eq!(repeat.scanned, 0);
+        assert_eq!(repeat.changed, 0);
+
+        // 4. Event outside retention kept its original verdict.
+        let conn = store.read_conn().unwrap();
+        let old_kind: String = conn
+            .query_row(
+                "SELECT traffic_kind FROM raw_events WHERE path = '/old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_kind, "bot");
     }
 }

@@ -148,7 +148,7 @@ Existing TOML users who want to move sites, goals, and webhooks into SQLite can 
 - **Goals & Funnels:** Match either custom JS events (`event = "signup"`) or path prefixes (`path = "/pricing"`), defined in `server.toml` (`[[sites.goals]]`, `[[sites.funnels]]`) or added live via MCP / `/settings`.
 - **Open-core boundary:** Single-player analytics (including goals, ordered funnels, briefing splits, AI crawlers, and the 14-tool MCP server) live in this AGPL-3.0 binary. [Derecho Cloud](https://app.derecho.dev/register) (Private Beta) runs the same core engine as a managed multi-tenant service with team workspaces, passphrase-protected share links, scheduled email digests, and extended retention.
 - **Webhooks:** Non-blocking per-endpoint workers for `goal_hit`, `agent_offline`, `agent_recovered`, and `5xx_spike`. Discord webhook URLs auto-format as color-coded rich embeds; generic endpoints receive JSON with `X-Derecho-Signature: sha256=<hex>`.
-- **Auto-updating enrichment:** With `auto_update_geoip = true` (default), `derecho` checks DB-IP City Lite & ASN Lite monthly, validates with `open_mmap`, and hot-swaps in memory with zero restart. Official OpenAI & Perplexity IP feeds refresh daily and sync to agents via `GET /ingest/v1/bot-ips`.
+- **Auto-updating enrichment & signed agent catalog:** With `auto_update_geoip = true` and `auto_update_catalog = true` (both default), `derecho` refreshes DB-IP City/ASN Lite monthly, fetches the minisign-verified agent catalog (`https://dl.derecho.dev/catalog.json`) and Web Bot Auth Ed25519 key directories daily, and syncs both catalog and official IP ranges to agents via `GET /ingest/v1/catalog` and `GET /ingest/v1/bot-ips` with zero restarts. Site owners can layer custom agents in `server.toml` (`[[server.custom_agents]]`).
 
 ---
 
@@ -164,6 +164,7 @@ derecho config-import
 derecho hash-password
 derecho geoip-update [--dir /var/lib/derecho] [--force]
 derecho backup -o snapshot.db
+derecho reclassify [--site <id>] [--dry-run] [--json]
 derecho test-hit --url http://127.0.0.1:8090 --site default --json
 ```
 

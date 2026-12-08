@@ -2,6 +2,7 @@ use crate::classify::apply_hub_authority;
 use crate::dedup::{BurstScannerDetector, SlidingDeduplicator};
 use crate::hash::utc_day;
 use crate::storage::migrations::apply_migrations;
+use crate::storage::reclassify::{ReclassifyOptions, ReclassifyReport, reclassify_events};
 use crate::wire::{ClassificationBasis, EventSource, IngestEvent, TrafficKind};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -28,6 +29,11 @@ pub enum WriterMsg {
     },
     /// Drain all pending dedup + buffered events to SQLite and signal completion.
     Flush(SyncSender<()>),
+    /// Re-derive verdicts and rebuild affected hourly rollups through the single writer.
+    Reclassify {
+        opts: ReclassifyOptions,
+        reply: Option<SyncSender<Result<ReclassifyReport, String>>>,
+    },
     /// Drain everything and exit the writer thread cleanly.
     Shutdown(SyncSender<()>),
 }
@@ -107,6 +113,26 @@ impl WriterHandle {
         if self.tx.send(WriterMsg::Flush(done_tx)).is_ok() {
             let _ = done_rx.recv();
         }
+    }
+
+    /// Run reclassification synchronously through the single writer thread.
+    pub fn reclassify_blocking(&self, opts: ReclassifyOptions) -> Result<ReclassifyReport, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WriterMsg::Reclassify {
+                opts,
+                reply: Some(tx),
+            })
+            .map_err(|_| "writer channel closed".to_string())?;
+        rx.recv()
+            .map_err(|_| "writer exited before replying".to_string())?
+    }
+
+    /// Queue a non-blocking background reclassification pass through the single writer thread.
+    pub fn try_send_reclassify(&self, opts: ReclassifyOptions) -> bool {
+        self.tx
+            .try_send(WriterMsg::Reclassify { opts, reply: None })
+            .is_ok()
     }
 
     pub fn shutdown(mut self) {
@@ -211,6 +237,34 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
                 last_flush = Instant::now();
                 last_dedup_drain = Instant::now();
                 let _ = done.send(());
+            }
+            Ok(WriterMsg::Reclassify { opts, reply }) => {
+                for mut ready in dedup.drain_all() {
+                    burst.observe_and_classify(&mut ready);
+                    ready_buf.push(ready);
+                }
+                flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                last_flush = Instant::now();
+                last_dedup_drain = Instant::now();
+                let res = reclassify_events(&mut conn, &opts).map_err(|e| e.to_string());
+                match &res {
+                    Ok(report) if report.changed > 0 => {
+                        tracing::info!(
+                            scanned = report.scanned,
+                            changed = report.changed,
+                            hours = report.affected_hours,
+                            version = %report.target_catalog_version,
+                            "catalog reclassification complete"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "catalog reclassification failed");
+                    }
+                    _ => {}
+                }
+                if let Some(tx) = reply {
+                    let _ = tx.send(res);
+                }
             }
             Ok(WriterMsg::Shutdown(done)) => {
                 for mut ready in dedup.drain_all() {

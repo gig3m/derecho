@@ -6,6 +6,8 @@ use derecho_core::agents::{
 };
 use derecho_core::botip::update_dynamic_bot_ips;
 use derecho_core::geo::{GeoIpHolder, GeoIpResolver};
+use derecho_core::storage::SqliteStore;
+use derecho_core::storage::reclassify::ReclassifyOptions;
 use derecho_core::webbotauth::{
     SignerKeySet, current_signer_key_set, parse_jwk_directory, replace_signer_key_set,
     update_host_signer_keys,
@@ -427,11 +429,14 @@ pub async fn refresh_signer_key_directories(cache_path: Option<&Path>) -> anyhow
 }
 
 /// Spawn a daily background loop that refreshes the signed agent catalog feed (when enabled),
-/// Web Bot Auth key directories for catalog signers, and official AI crawler IP feeds on the hub.
+/// triggers automatic reclassification when `catalog_version` advances, refreshes Web Bot Auth
+/// key directories for catalog signers, and refreshes official AI crawler IP feeds on the hub.
 pub fn spawn_catalog_and_ip_refresher(
     auto_update_catalog: bool,
     catalog_url: Option<String>,
     cache_path: Option<PathBuf>,
+    store: Option<std::sync::Arc<SqliteStore>>,
+    retention_days: u32,
 ) {
     let url = catalog_url.unwrap_or_else(default_catalog_url);
     let keys_cache_path = cache_path
@@ -441,8 +446,25 @@ pub fn spawn_catalog_and_ip_refresher(
         tokio::time::sleep(Duration::from_secs(10)).await;
         loop {
             if auto_update_catalog {
+                let prev_ver = catalog_version();
                 match refresh_catalog_feed(&url, cache_path.as_deref()).await {
-                    Ok(ver) => tracing::info!(version = %ver, "refreshed signed agent catalog"),
+                    Ok(ver) => {
+                        tracing::info!(version = %ver, "refreshed signed agent catalog");
+                        if ver != prev_ver
+                            && let Some(ref st) = store
+                            && !st.writer().try_send_reclassify(ReclassifyOptions {
+                                site_id: None,
+                                dry_run: false,
+                                retention_days,
+                                ..Default::default()
+                            })
+                        {
+                            tracing::warn!(
+                                version = %ver,
+                                "writer channel full; automatic catalog reclassification skipped (run `derecho reclassify` manually)"
+                            );
+                        }
+                    }
                     Err(e) => {
                         tracing::debug!(error = %e, url = %url, "agent catalog refresh skipped; keeping active catalog")
                     }
@@ -470,7 +492,7 @@ pub fn spawn_catalog_and_ip_refresher(
 
 /// Spawn a daily background loop that refreshes official AI crawler IP feeds on the hub.
 pub fn spawn_ai_bot_ip_refresher() {
-    spawn_catalog_and_ip_refresher(false, None, None);
+    spawn_catalog_and_ip_refresher(false, None, None, None, 90);
 }
 
 /// Spawn a daily background loop (with startup jitter) that keeps DB-IP City & ASN `.mmdb`
