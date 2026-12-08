@@ -139,7 +139,7 @@ WantedBy=multi-user.target"#
         }
         "script" => {
             println!(
-                r#"<!-- Option 1: First-party (recommended, ad-blocker proof; pair with nginx-proxy, caddy-proxy, or @derecho/edge) -->
+                r#"<!-- Option 1: First-party (recommended, avoids third-party blocklists; pair with nginx-proxy, caddy-proxy, or @derecho/edge) -->
 <script defer src="/_d.js" data-site="default"></script>
 
 <!-- Option 2: Hub-hosted (zero proxy changes; replace host & data-site) -->
