@@ -1065,8 +1065,11 @@ mod tests {
         );
     }
 
+    static CATALOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn reclassification_moves_past_events_rebuilds_rollups_and_is_idempotent() {
+        let _catalog_lock = CATALOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::agents::{
             AddressPolicy, AgentEntry, AgentRole, reset_to_builtin, set_config_agents,
         };
@@ -1267,5 +1270,141 @@ mod tests {
             )
             .unwrap();
         assert_eq!(old_kind, "bot");
+    }
+
+    #[test]
+    fn reclassification_rebuilds_sessions_and_daily_visitors_and_blocks_forged_wba_promotion() {
+        let _catalog_lock = CATALOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::agents::{
+            AddressPolicy, AgentEntry, AgentRole, reset_to_builtin, set_config_agents,
+        };
+        use crate::storage::reclassify::ReclassifyOptions;
+        use crate::wire::{ClassificationBasis, SignatureStatus};
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                reset_to_builtin();
+            }
+        }
+        let _guard = ResetGuard;
+
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(WriterConfig {
+            db_path: dir.path().join("reclassify-sessions.db"),
+            flush_interval_ms: 50,
+            flush_batch_size: 100,
+            dedup_window_secs: 0,
+            retention_days: 90,
+            rollup_retention_days: None,
+        })
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let old_ver = "2025-01-01.1".to_string();
+
+        // 1. Human pageview whose UA product will become a new AI assistant (creates session + daily_visitor).
+        // 2. Known catalog signer (`chatgpt.com`) with Unverified signature ("Unverified signed agent")
+        //    must NEVER be promoted to Declared AI on reclassification.
+        assert!(store.writer().try_send_events(vec![
+            IngestEvent {
+                site_id: "s1".into(),
+                ts: now - 300,
+                visitor_hash: [42; 16],
+                path: "/pricing".into(),
+                status: 200,
+                traffic_kind: TrafficKind::Human,
+                basis: Some(ClassificationBasis::None),
+                ua_products: Some(vec!["Mozilla".into(), "StealthAssist".into()]),
+                source: EventSource::Js,
+                catalog_version: Some(old_ver.clone()),
+                ..Default::default()
+            },
+            IngestEvent {
+                site_id: "s1".into(),
+                ts: now - 250,
+                visitor_hash: [43; 16],
+                path: "/forged".into(),
+                status: 200,
+                traffic_kind: TrafficKind::Bot,
+                bot_name: Some("Unverified signed agent (chatgpt.com)".into()),
+                basis: Some(ClassificationBasis::UnverifiedSignature),
+                signer: Some("chatgpt.com".into()),
+                signature: Some(SignatureStatus::Unverified),
+                source: EventSource::Server,
+                catalog_version: Some(old_ver),
+                ..Default::default()
+            },
+        ]));
+        store.writer().flush_blocking();
+
+        let before = store
+            .query_report("s1", now - 3600, now + 3600, 10)
+            .unwrap();
+        assert_eq!(before.overview.pageviews, 1);
+        assert_eq!(before.sessions.visits, 1);
+        assert_eq!(before.overview.unique_visitors, 1);
+
+        // Register `StealthAssist` in catalog and reclassify.
+        set_config_agents(vec![AgentEntry {
+            id: "stealth-assist".into(),
+            name: "StealthAssist".into(),
+            operator: "Test".into(),
+            role: AgentRole::Assistant,
+            ua_tokens: vec!["stealthassist".into()],
+            signers: vec![],
+            address_feed: None,
+            fallback_cidrs: vec![],
+            address_policy: AddressPolicy::Advisory,
+            ai: None,
+        }])
+        .unwrap();
+
+        let rep = store
+            .writer()
+            .reclassify_blocking(ReclassifyOptions {
+                site_id: Some("s1".into()),
+                dry_run: false,
+                retention_days: 90,
+                batch_size: 10,
+            })
+            .unwrap();
+        // Only the StealthAssist human row changed; the forged/unverified chatgpt.com row did NOT.
+        assert_eq!(rep.changed, 1);
+
+        let after = store
+            .query_report("s1", now - 3600, now + 3600, 10)
+            .unwrap();
+        assert_eq!(after.overview.pageviews, 0);
+        assert_eq!(
+            after.sessions.visits, 0,
+            "reclassified human session must be removed"
+        );
+        assert_eq!(
+            after.overview.unique_visitors, 0,
+            "reclassified human daily visitor must be removed"
+        );
+        assert_eq!(after.overview.ai_crawler_hits, 1);
+        assert_eq!(
+            after.overview.bot_hits, 1,
+            "unverified known signer must stay Junk"
+        );
+
+        let conn = store.read_conn().unwrap();
+        let sess_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE site_id = 's1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dv_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM daily_visitors WHERE site_id = 's1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sess_count, 0);
+        assert_eq!(dv_count, 0);
     }
 }

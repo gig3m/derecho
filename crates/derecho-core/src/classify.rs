@@ -383,6 +383,9 @@ pub fn apply_hub_authority(ev: &mut IngestEvent) {
         ev.ai_referral = None;
         ev.basis = Some(ClassificationBasis::UnverifiedSignature);
         ev.bot_name = Some(match host_opt {
+            Some(h) if crate::agents::lookup_by_signer(&h).is_some() => {
+                format!("Unverified signed agent ({h})")
+            }
             Some(h) => format!("Unrecognised signed agent ({h})"),
             None => "Unrecognised signed agent".to_string(),
         });

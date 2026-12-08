@@ -1,6 +1,7 @@
 use crate::agents::{
     AddressPolicy, catalog_version, classify_ua_products, lookup_by_signer, role_for_agent,
 };
+use crate::hash::utc_day;
 use crate::storage::writer::MAX_UNRECOGNISED_SIGNERS_PER_SITE_HOUR;
 use crate::wire::{AddressCheck, ClassificationBasis, SignatureStatus, TrafficKind};
 use chrono::Utc;
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const DEFAULT_RECLASSIFY_BATCH_SIZE: usize = 1000;
+const SESSION_TIMEOUT_SECS: i64 = 1800;
 
 #[derive(Debug, Clone)]
 pub struct ReclassifyOptions {
@@ -87,6 +89,9 @@ struct StoredRow {
     id: i64,
     site_id: String,
     ts: i64,
+    status: i64,
+    bytes: i64,
+    visitor_hash: Option<Vec<u8>>,
     traffic_kind: String,
     bot_name: Option<String>,
     agent_id: Option<String>,
@@ -97,11 +102,86 @@ struct StoredRow {
     address_check: Option<AddressCheck>,
 }
 
+#[derive(Clone)]
 struct DerivedVerdict {
     traffic_kind: &'static str,
     bot_name: Option<String>,
     agent_id: Option<String>,
     basis: ClassificationBasis,
+}
+
+/// Delta for `stats_ai_crawlers_hourly` used when an hour contains pre-V12 legacy AI rows
+/// (`basis IS NULL`) so rebuilding that boundary hour never destroys migrated verified/spoofed counts.
+#[derive(Clone)]
+struct AiRollupDelta {
+    bot_name: String,
+    status_class: i64,
+    bytes_delta: i64,
+    hits_delta: i64,
+    verified_delta: i64,
+    spoofed_delta: i64,
+    signed_delta: i64,
+    address_verified_delta: i64,
+    declared_delta: i64,
+    impersonated_delta: i64,
+}
+
+fn ai_rollup_contribution(
+    traffic_kind: &str,
+    bot_name: Option<&str>,
+    basis: Option<ClassificationBasis>,
+    status: i64,
+    bytes: i64,
+    sign: i64,
+) -> Option<AiRollupDelta> {
+    let status_class = (status / 100) * 100;
+    if traffic_kind == "ai_crawler" {
+        let eff_basis = match basis {
+            Some(
+                b @ (ClassificationBasis::Signed
+                | ClassificationBasis::AddressVerified
+                | ClassificationBasis::Declared
+                | ClassificationBasis::Impersonated),
+            ) => b,
+            _ => ClassificationBasis::Declared,
+        };
+        let signed = (eff_basis == ClassificationBasis::Signed) as i64 * sign;
+        let addr_ver = (eff_basis == ClassificationBasis::AddressVerified) as i64 * sign;
+        let declared = (eff_basis == ClassificationBasis::Declared) as i64 * sign;
+        let impersonated = (eff_basis == ClassificationBasis::Impersonated) as i64 * sign;
+        let verified = ((eff_basis == ClassificationBasis::Signed
+            || eff_basis == ClassificationBasis::AddressVerified) as i64)
+            * sign;
+        return Some(AiRollupDelta {
+            bot_name: bot_name.unwrap_or("UnknownAI").to_string(),
+            status_class,
+            bytes_delta: bytes * sign,
+            hits_delta: sign,
+            verified_delta: verified,
+            spoofed_delta: impersonated,
+            signed_delta: signed,
+            address_verified_delta: addr_ver,
+            declared_delta: declared,
+            impersonated_delta: impersonated,
+        });
+    }
+    if basis == Some(ClassificationBasis::Impersonated) {
+        let raw_name = bot_name.unwrap_or("UnknownAI");
+        let canonical = raw_name.strip_prefix("Impersonating ").unwrap_or(raw_name);
+        return Some(AiRollupDelta {
+            bot_name: canonical.to_string(),
+            status_class,
+            bytes_delta: bytes * sign,
+            hits_delta: sign,
+            verified_delta: 0,
+            spoofed_delta: sign,
+            signed_delta: 0,
+            address_verified_delta: 0,
+            declared_delta: 0,
+            impersonated_delta: sign,
+        });
+    }
+    None
 }
 
 fn rederive_verdict(row: &StoredRow) -> Option<DerivedVerdict> {
@@ -165,13 +245,43 @@ fn rederive_verdict(row: &StoredRow) -> Option<DerivedVerdict> {
         }
     }
 
-    // 2. A past unverified signature from a signer added to the catalog later cannot be
-    //    re-verified (signature evidence was discarded), so attribute it with basis `declared`.
-    //    Never promote an `invalid` (failed cryptographic check) signature.
+    // 2. A past unverified signature from a signer that was *unrecognised* at ingest time
+    //    (not a known catalog signer that failed key verification) and was later added to the
+    //    catalog cannot be cryptographically re-verified (signature evidence was discarded).
+    //    Attribute it respecting the agent's address policy. Never promote `invalid` or
+    //    `"Unverified signed agent (...)"` rows.
     if row.signature == Some(SignatureStatus::Unverified)
+        && row
+            .bot_name
+            .as_deref()
+            .is_some_and(|b| b.starts_with("Unrecognised signed agent ("))
         && let Some(ref signer) = row.signer
         && let Some(entry) = lookup_by_signer(signer)
     {
+        if entry.traffic_kind() == TrafficKind::AiCrawler {
+            return match row.address_check.unwrap_or(AddressCheck::NoRange) {
+                AddressCheck::InRange => Some(DerivedVerdict {
+                    traffic_kind: "ai_crawler",
+                    bot_name: Some(entry.name),
+                    agent_id: Some(entry.id),
+                    basis: ClassificationBasis::AddressVerified,
+                }),
+                AddressCheck::OutOfRange if entry.address_policy == AddressPolicy::Strict => {
+                    Some(DerivedVerdict {
+                        traffic_kind: "bot",
+                        bot_name: Some(format!("Impersonating {}", entry.name)),
+                        agent_id: Some(entry.id),
+                        basis: ClassificationBasis::Impersonated,
+                    })
+                }
+                _ => Some(DerivedVerdict {
+                    traffic_kind: "ai_crawler",
+                    bot_name: Some(entry.name),
+                    agent_id: Some(entry.id),
+                    basis: ClassificationBasis::Declared,
+                }),
+            };
+        }
         return Some(DerivedVerdict {
             traffic_kind: entry.traffic_kind().as_str(),
             bot_name: Some(entry.name),
@@ -183,75 +293,89 @@ fn rederive_verdict(row: &StoredRow) -> Option<DerivedVerdict> {
     None
 }
 
-/// Re-derive verdicts for `raw_events` inside retention whose `catalog_version` is older than
-/// the active catalog, and rebuild affected hourly rollups so they equal a from-scratch rebuild.
-/// Runs in bounded batches; idempotent and resumable.
-pub fn reclassify_events(
-    conn: &mut Connection,
-    opts: &ReclassifyOptions,
-) -> rusqlite::Result<ReclassifyReport> {
-    let target_ver = catalog_version();
-    let batch_size = opts.batch_size.max(1) as i64;
-    let now = Utc::now().timestamp();
-    let cutoff_ts = if opts.retention_days == 0 {
-        i64::MIN
-    } else {
-        // Round up to the next full hour boundary so a partially-pruned boundary hour is never
-        // rebuilt from incomplete `raw_events`.
-        let raw_cutoff = now - (opts.retention_days as i64) * 86_400;
-        raw_cutoff - raw_cutoff.rem_euclid(3600) + 3600
-    };
+/// Stateful, incremental reclassification runner that processes one bounded batch per `step()`
+/// call so the single-writer loop can interleave incoming `Events` between batches, while
+/// rebuilding each affected `(site_id, hour_ts)` strictly once.
+pub struct ReclassifySession {
+    opts: ReclassifyOptions,
+    target_ver: String,
+    batch_size: i64,
+    now: i64,
+    cutoff_ts: i64,
+    cursor: Option<(String, i64, i64)>,
+    scanned: usize,
+    changed: usize,
+    affected_hours: BTreeSet<(String, i64)>,
+    pending_hours: BTreeMap<(String, i64), Vec<AiRollupDelta>>,
+    pending_human_days: BTreeSet<(String, i32, i64)>,
+    pending_human_visitors: BTreeSet<(String, Vec<u8>)>,
+    site_changed_counts: BTreeMap<String, usize>,
+    site_affected_hours: BTreeMap<String, BTreeSet<i64>>,
+    audience_moves: BTreeMap<String, usize>,
+    finished: bool,
+}
 
-    let mut last_id: i64 = 0;
-    let mut scanned = 0usize;
-    let mut changed = 0usize;
-    let mut affected_hours: BTreeSet<(String, i64)> = BTreeSet::new();
-    let mut site_changed_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut site_affected_hours: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
-    let mut audience_moves: BTreeMap<String, usize> = BTreeMap::new();
-
-    loop {
-        let batch: Vec<StoredRow> = {
-            if let Some(ref site_id) = opts.site_id {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, site_id, ts, traffic_kind, bot_name, agent_id, basis, signer, signature, ua_products, address_check
-                     FROM raw_events
-                     WHERE id > ?1 AND ts >= ?2 AND site_id = ?3
-                       AND (catalog_version IS NULL OR catalog_version != ?4)
-                     ORDER BY id ASC
-                     LIMIT ?5",
-                )?;
-                let rows = stmt.query_map(
-                    params![last_id, cutoff_ts, site_id, target_ver, batch_size],
-                    map_stored_row,
-                )?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, site_id, ts, traffic_kind, bot_name, agent_id, basis, signer, signature, ua_products, address_check
-                     FROM raw_events
-                     WHERE id > ?1 AND ts >= ?2
-                       AND (catalog_version IS NULL OR catalog_version != ?3)
-                     ORDER BY id ASC
-                     LIMIT ?4",
-                )?;
-                let rows = stmt.query_map(
-                    params![last_id, cutoff_ts, target_ver, batch_size],
-                    map_stored_row,
-                )?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            }
+impl ReclassifySession {
+    pub fn new(opts: ReclassifyOptions) -> Self {
+        let target_ver = catalog_version();
+        let batch_size = opts.batch_size.max(1) as i64;
+        let now = Utc::now().timestamp();
+        let cutoff_ts = if opts.retention_days == 0 {
+            i64::MIN
+        } else {
+            // Round up to the next full hour boundary so a partially-pruned boundary hour is never
+            // rebuilt from incomplete `raw_events`.
+            let raw_cutoff = now - (opts.retention_days as i64) * 86_400;
+            raw_cutoff - raw_cutoff.rem_euclid(3600) + 3600
         };
+        Self {
+            opts,
+            target_ver,
+            batch_size,
+            now,
+            cutoff_ts,
+            cursor: None,
+            scanned: 0,
+            changed: 0,
+            affected_hours: BTreeSet::new(),
+            pending_hours: BTreeMap::new(),
+            pending_human_days: BTreeSet::new(),
+            pending_human_visitors: BTreeSet::new(),
+            site_changed_counts: BTreeMap::new(),
+            site_affected_hours: BTreeMap::new(),
+            audience_moves: BTreeMap::new(),
+            finished: false,
+        }
+    }
 
-        if batch.is_empty() {
-            break;
+    /// Execute one bounded batch. Returns `Ok(true)` if more work remains, `Ok(false)` when done.
+    pub fn step(&mut self, conn: &mut Connection) -> rusqlite::Result<bool> {
+        if self.finished {
+            return Ok(false);
         }
 
-        last_id = batch.last().map(|r| r.id).unwrap_or(last_id);
-        scanned += batch.len();
+        let batch = self.fetch_next_batch(conn)?;
+        if batch.is_empty() {
+            if !self.opts.dry_run {
+                let tx = conn.transaction()?;
+                self.flush_pending_rollups_in_tx(&tx, None)?;
+                self.write_annotations_in_tx(&tx)?;
+                tx.commit()?;
+            }
+            self.finished = true;
+            return Ok(false);
+        }
+
+        if let Some(last) = batch.last() {
+            self.cursor = Some((last.site_id.clone(), last.ts, last.id));
+        }
+        let batch_tail_hour = batch
+            .last()
+            .map(|r| (r.site_id.clone(), r.ts - r.ts.rem_euclid(3600)));
+
+        self.scanned += batch.len();
 
         let mut updates: Vec<(i64, Option<DerivedVerdict>)> = Vec::with_capacity(batch.len());
-        let mut batch_hours: BTreeSet<(String, i64)> = BTreeSet::new();
 
         for row in &batch {
             let derived = rederive_verdict(row);
@@ -266,18 +390,54 @@ pub fn reclassify_events(
             };
 
             if is_changed && let Some(ref d) = derived {
-                changed += 1;
+                self.changed += 1;
                 let from_aud = audience_of(&row.traffic_kind, row.bot_name.as_deref(), row.basis);
                 let to_aud = audience_of(d.traffic_kind, d.bot_name.as_deref(), Some(d.basis));
                 if from_aud != to_aud {
                     let key = format!("{}->{}", from_aud.as_str(), to_aud.as_str());
-                    *audience_moves.entry(key).or_insert(0) += 1;
+                    *self.audience_moves.entry(key).or_insert(0) += 1;
                 }
                 let hour_ts = row.ts - row.ts.rem_euclid(3600);
-                batch_hours.insert((row.site_id.clone(), hour_ts));
-                affected_hours.insert((row.site_id.clone(), hour_ts));
-                *site_changed_counts.entry(row.site_id.clone()).or_insert(0) += 1;
-                site_affected_hours
+                let hour_key = (row.site_id.clone(), hour_ts);
+                let deltas = self.pending_hours.entry(hour_key.clone()).or_default();
+                if let Some(old_delta) = ai_rollup_contribution(
+                    &row.traffic_kind,
+                    row.bot_name.as_deref(),
+                    row.basis,
+                    row.status,
+                    row.bytes,
+                    -1,
+                ) {
+                    deltas.push(old_delta);
+                }
+                if let Some(new_delta) = ai_rollup_contribution(
+                    d.traffic_kind,
+                    d.bot_name.as_deref(),
+                    Some(d.basis),
+                    row.status,
+                    row.bytes,
+                    1,
+                ) {
+                    deltas.push(new_delta);
+                }
+
+                if row.traffic_kind == "human" || d.traffic_kind == "human" {
+                    let day = utc_day(row.ts);
+                    let day_start = row.ts - row.ts.rem_euclid(86_400);
+                    self.pending_human_days
+                        .insert((row.site_id.clone(), day, day_start));
+                    if let Some(ref vh) = row.visitor_hash {
+                        self.pending_human_visitors
+                            .insert((row.site_id.clone(), vh.clone()));
+                    }
+                }
+
+                self.affected_hours.insert(hour_key);
+                *self
+                    .site_changed_counts
+                    .entry(row.site_id.clone())
+                    .or_insert(0) += 1;
+                self.site_affected_hours
                     .entry(row.site_id.clone())
                     .or_default()
                     .insert(hour_ts);
@@ -287,7 +447,7 @@ pub fn reclassify_events(
             }
         }
 
-        if !opts.dry_run {
+        if !self.opts.dry_run {
             let tx = conn.transaction()?;
             {
                 let mut upd_changed = tx.prepare_cached(
@@ -309,70 +469,412 @@ pub fn reclassify_events(
                             d.bot_name,
                             d.agent_id,
                             d.basis.as_str(),
-                            target_ver,
+                            self.target_ver,
                             id,
                         ])?;
                     } else {
-                        upd_ver.execute(params![target_ver, id])?;
+                        upd_ver.execute(params![self.target_ver, id])?;
                     }
                 }
             }
-            // Rebuild affected hours inside the same transaction as this batch's raw_events
-            // updates so any crash or interruption leaves rollups consistent and resumable.
-            for (site_id, hour_ts) in &batch_hours {
-                rebuild_hour_rollups_in_tx(&tx, site_id, *hour_ts)?;
-            }
+            // Rebuild every completed hour (strictly before `batch_tail_hour`) inside the same
+            // transaction. The single open tail hour is deferred until the next batch moves past
+            // it or reaches EOF, guaranteeing each hour is rebuilt at most once.
+            self.flush_pending_rollups_in_tx(&tx, batch_tail_hour.as_ref())?;
             tx.commit()?;
         }
+
+        Ok(true)
     }
 
-    if !opts.dry_run && changed > 0 {
-        let tx = conn.transaction()?;
-        {
-            let mut ann_stmt = tx.prepare_cached(
-                "INSERT INTO site_annotations (site_id, ts, label, kind, note)
-                 VALUES (?1, ?2, ?3, 'catalog', ?4)",
-            )?;
-            let label = format!("Catalog reclassified ({target_ver})");
-            for (site_id, site_cnt) in &site_changed_counts {
-                let hrs = site_affected_hours.get(site_id).map_or(0, BTreeSet::len);
-                let note = format!("{site_cnt} event(s) updated across {hrs} hour(s)");
-                ann_stmt.execute(params![site_id, now, label, note])?;
+    pub fn into_report(self) -> ReclassifyReport {
+        ReclassifyReport {
+            target_catalog_version: self.target_ver,
+            dry_run: self.opts.dry_run,
+            scanned: self.scanned,
+            changed: self.changed,
+            affected_hours: self.affected_hours.len(),
+            affected_sites: self.site_changed_counts.into_keys().collect(),
+            audience_moves: self.audience_moves,
+        }
+    }
+
+    fn fetch_next_batch(&self, conn: &Connection) -> rusqlite::Result<Vec<StoredRow>> {
+        match (&self.opts.site_id, &self.cursor) {
+            (Some(site_id), Some((_, last_ts, last_id))) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, site_id, ts, status, bytes, visitor_hash, traffic_kind, bot_name,
+                            agent_id, basis, signer, signature, ua_products, address_check
+                     FROM raw_events
+                     WHERE ts >= ?1 AND site_id = ?2
+                       AND (catalog_version IS NULL OR catalog_version != ?3)
+                       AND (ts > ?4 OR (ts = ?4 AND id > ?5))
+                     ORDER BY ts ASC, id ASC
+                     LIMIT ?6",
+                )?;
+                let rows = stmt.query_map(
+                    params![
+                        self.cutoff_ts,
+                        site_id,
+                        self.target_ver,
+                        last_ts,
+                        last_id,
+                        self.batch_size
+                    ],
+                    map_stored_row,
+                )?;
+                rows.collect()
+            }
+            (Some(site_id), None) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, site_id, ts, status, bytes, visitor_hash, traffic_kind, bot_name,
+                            agent_id, basis, signer, signature, ua_products, address_check
+                     FROM raw_events
+                     WHERE ts >= ?1 AND site_id = ?2
+                       AND (catalog_version IS NULL OR catalog_version != ?3)
+                     ORDER BY ts ASC, id ASC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(
+                    params![self.cutoff_ts, site_id, self.target_ver, self.batch_size],
+                    map_stored_row,
+                )?;
+                rows.collect()
+            }
+            (None, Some((last_site, last_ts, last_id))) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, site_id, ts, status, bytes, visitor_hash, traffic_kind, bot_name,
+                            agent_id, basis, signer, signature, ua_products, address_check
+                     FROM raw_events
+                     WHERE ts >= ?1
+                       AND (catalog_version IS NULL OR catalog_version != ?2)
+                       AND (site_id > ?3 OR (site_id = ?3 AND (ts > ?4 OR (ts = ?4 AND id > ?5))))
+                     ORDER BY site_id ASC, ts ASC, id ASC
+                     LIMIT ?6",
+                )?;
+                let rows = stmt.query_map(
+                    params![
+                        self.cutoff_ts,
+                        self.target_ver,
+                        last_site,
+                        last_ts,
+                        last_id,
+                        self.batch_size
+                    ],
+                    map_stored_row,
+                )?;
+                rows.collect()
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, site_id, ts, status, bytes, visitor_hash, traffic_kind, bot_name,
+                            agent_id, basis, signer, signature, ua_products, address_check
+                     FROM raw_events
+                     WHERE ts >= ?1
+                       AND (catalog_version IS NULL OR catalog_version != ?2)
+                     ORDER BY site_id ASC, ts ASC, id ASC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![self.cutoff_ts, self.target_ver, self.batch_size],
+                    map_stored_row,
+                )?;
+                rows.collect()
             }
         }
-        tx.commit()?;
     }
 
-    Ok(ReclassifyReport {
-        target_catalog_version: target_ver,
-        dry_run: opts.dry_run,
-        scanned,
-        changed,
-        affected_hours: affected_hours.len(),
-        affected_sites: site_changed_counts.into_keys().collect(),
-        audience_moves,
-    })
+    fn flush_pending_rollups_in_tx(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        keep_open_hour: Option<&(String, i64)>,
+    ) -> rusqlite::Result<()> {
+        let ready_keys: Vec<(String, i64)> = self
+            .pending_hours
+            .keys()
+            .filter(|k| keep_open_hour.is_none_or(|open| *k < open))
+            .cloned()
+            .collect();
+
+        for key in ready_keys {
+            if let Some(deltas) = self.pending_hours.remove(&key) {
+                rebuild_hour_rollups_in_tx_with_deltas(tx, &key.0, key.1, Some(&deltas))?;
+            }
+        }
+
+        // Rebuild affected `daily_visitors` and `sessions` when no open hour remains for them
+        // (at EOF, `keep_open_hour` is `None`, so all remaining human materializations flush).
+        if keep_open_hour.is_none() {
+            let days = std::mem::take(&mut self.pending_human_days);
+            for (site_id, day, day_start) in days {
+                rebuild_daily_visitors_in_tx(tx, &site_id, day, day_start)?;
+            }
+            let visitors = std::mem::take(&mut self.pending_human_visitors);
+            for (site_id, visitor_hash) in visitors {
+                rebuild_visitor_sessions_in_tx(tx, &site_id, &visitor_hash)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_annotations_in_tx(&self, tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+        if self.changed == 0 {
+            return Ok(());
+        }
+        let mut ann_stmt = tx.prepare_cached(
+            "INSERT INTO site_annotations (site_id, ts, label, kind, note)
+             VALUES (?1, ?2, ?3, 'catalog', ?4)",
+        )?;
+        let label = format!("Catalog reclassified ({})", self.target_ver);
+        for (site_id, site_cnt) in &self.site_changed_counts {
+            let hrs = self
+                .site_affected_hours
+                .get(site_id)
+                .map_or(0, BTreeSet::len);
+            let note = format!("{site_cnt} event(s) updated across {hrs} hour(s)");
+            ann_stmt.execute(params![site_id, self.now, label, note])?;
+        }
+        Ok(())
+    }
+}
+
+/// Re-derive verdicts for `raw_events` inside retention whose `catalog_version` is older than
+/// the active catalog, and rebuild affected rollups (`stats_*`, `daily_visitors`, `sessions`).
+/// Runs in bounded batches; idempotent and resumable.
+pub fn reclassify_events(
+    conn: &mut Connection,
+    opts: &ReclassifyOptions,
+) -> rusqlite::Result<ReclassifyReport> {
+    let mut session = ReclassifySession::new(opts.clone());
+    while session.step(conn)? {}
+    Ok(session.into_report())
 }
 
 fn map_stored_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
-    let basis_raw: Option<String> = r.get(6)?;
-    let sig_raw: Option<String> = r.get(8)?;
-    let addr_raw: Option<String> = r.get(10)?;
+    let basis_raw: Option<String> = r.get(9)?;
+    let sig_raw: Option<String> = r.get(11)?;
+    let addr_raw: Option<String> = r.get(13)?;
     Ok(StoredRow {
         id: r.get(0)?,
         site_id: r.get(1)?,
         ts: r.get(2)?,
-        traffic_kind: r.get(3)?,
-        bot_name: r.get(4)?,
-        agent_id: r.get(5)?,
+        status: r.get(3)?,
+        bytes: r.get(4)?,
+        visitor_hash: r.get(5)?,
+        traffic_kind: r.get(6)?,
+        bot_name: r.get(7)?,
+        agent_id: r.get(8)?,
         basis: basis_raw
             .as_deref()
             .and_then(ClassificationBasis::from_str_opt),
-        signer: r.get(7)?,
+        signer: r.get(10)?,
         signature: sig_raw.as_deref().and_then(SignatureStatus::from_str_opt),
-        ua_products: r.get(9)?,
+        ua_products: r.get(12)?,
         address_check: addr_raw.as_deref().and_then(AddressCheck::from_str_opt),
     })
+}
+
+fn is_human_excluded(status: i64, source: &str) -> bool {
+    let is_server_like = source == "server" || source == "pixel";
+    status >= 500
+        || ((status >= 400 || ((300..400).contains(&status) && status != 304)) && is_server_like)
+}
+
+fn rebuild_daily_visitors_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    site_id: &str,
+    day: i32,
+    day_start: i64,
+) -> rusqlite::Result<()> {
+    let day_end = day_start + 86_400;
+    tx.execute(
+        "DELETE FROM daily_visitors WHERE site_id = ?1 AND day = ?2",
+        params![site_id, day],
+    )?;
+    tx.execute(
+        "INSERT INTO daily_visitors (site_id, day, visitor_hash, js_verified)
+         SELECT site_id, ?2, visitor_hash,
+                MAX(CASE WHEN source IN ('js', 'hybrid') THEN 1 ELSE 0 END)
+         FROM raw_events
+         WHERE site_id = ?1 AND ts >= ?3 AND ts < ?4
+           AND traffic_kind = 'human'
+           AND visitor_hash IS NOT NULL
+           AND NOT (
+               status >= 500
+               OR ((status >= 400 OR (status >= 300 AND status < 400 AND status != 304))
+                   AND source IN ('server', 'pixel'))
+           )
+         GROUP BY site_id, visitor_hash",
+        params![site_id, day, day_start, day_end],
+    )?;
+    Ok(())
+}
+
+fn rebuild_visitor_sessions_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    site_id: &str,
+    visitor_hash: &[u8],
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM sessions WHERE site_id = ?1 AND visitor_hash = ?2",
+        params![site_id, visitor_hash],
+    )?;
+
+    let mut sel = tx.prepare_cached(
+        "SELECT ts, path, status, source, referrer_host, ai_referral,
+                utm_source, utm_medium, utm_campaign,
+                country, region, city, browser, os, device
+         FROM raw_events
+         WHERE site_id = ?1 AND visitor_hash = ?2
+           AND traffic_kind = 'human'
+           AND event_name IS NULL
+         ORDER BY ts ASC, id ASC",
+    )?;
+
+    let mut ins = tx.prepare_cached(
+        "INSERT INTO sessions (
+            site_id, visitor_hash, started_ts, last_ts, entry_path, exit_path, pageviews,
+            referrer_host, ai_referral, utm_source, utm_medium, utm_campaign,
+            country, region, city, browser, os, device
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+    )?;
+
+    struct AccSession {
+        started_ts: i64,
+        last_ts: i64,
+        entry_path: String,
+        exit_path: String,
+        pageviews: i64,
+        referrer_host: Option<String>,
+        ai_referral: Option<String>,
+        utm_source: Option<String>,
+        utm_medium: Option<String>,
+        utm_campaign: Option<String>,
+        country: Option<String>,
+        region: Option<String>,
+        city: Option<String>,
+        browser: Option<String>,
+        os: Option<String>,
+        device: Option<String>,
+    }
+
+    let mut current: Option<AccSession> = None;
+
+    let mut rows = sel.query(params![site_id, visitor_hash])?;
+    while let Some(r) = rows.next()? {
+        let ts: i64 = r.get(0)?;
+        let path: String = r.get(1)?;
+        let status: i64 = r.get(2)?;
+        let source: String = r.get(3)?;
+        if is_human_excluded(status, &source) {
+            continue;
+        }
+        let referrer_host: Option<String> = r.get(4)?;
+        let ai_referral: Option<String> = r.get(5)?;
+        let utm_source: Option<String> = r.get(6)?;
+        let utm_medium: Option<String> = r.get(7)?;
+        let utm_campaign: Option<String> = r.get(8)?;
+        let country: Option<String> = r.get(9)?;
+        let region: Option<String> = r.get(10)?;
+        let city: Option<String> = r.get(11)?;
+        let browser: Option<String> = r.get(12)?;
+        let os: Option<String> = r.get(13)?;
+        let device: Option<String> = r.get(14)?;
+
+        if let Some(ref mut acc) = current
+            && ts <= acc.last_ts + SESSION_TIMEOUT_SECS
+        {
+            acc.last_ts = ts;
+            acc.exit_path = path;
+            acc.pageviews += 1;
+            if acc.country.is_none() {
+                acc.country = country;
+            }
+            if acc.region.is_none() {
+                acc.region = region;
+            }
+            if acc.city.is_none() {
+                acc.city = city;
+            }
+            if acc.browser.is_none() {
+                acc.browser = browser;
+            }
+            if acc.os.is_none() {
+                acc.os = os;
+            }
+            if acc.device.is_none() {
+                acc.device = device;
+            }
+            continue;
+        }
+
+        if let Some(acc) = current.take() {
+            ins.execute(params![
+                site_id,
+                visitor_hash,
+                acc.started_ts,
+                acc.last_ts,
+                acc.entry_path,
+                acc.exit_path,
+                acc.pageviews,
+                acc.referrer_host,
+                acc.ai_referral,
+                acc.utm_source,
+                acc.utm_medium,
+                acc.utm_campaign,
+                acc.country,
+                acc.region,
+                acc.city,
+                acc.browser,
+                acc.os,
+                acc.device,
+            ])?;
+        }
+
+        current = Some(AccSession {
+            started_ts: ts,
+            last_ts: ts,
+            entry_path: path.clone(),
+            exit_path: path,
+            pageviews: 1,
+            referrer_host,
+            ai_referral,
+            utm_source,
+            utm_medium,
+            utm_campaign,
+            country,
+            region,
+            city,
+            browser,
+            os,
+            device,
+        });
+    }
+
+    if let Some(acc) = current {
+        ins.execute(params![
+            site_id,
+            visitor_hash,
+            acc.started_ts,
+            acc.last_ts,
+            acc.entry_path,
+            acc.exit_path,
+            acc.pageviews,
+            acc.referrer_host,
+            acc.ai_referral,
+            acc.utm_source,
+            acc.utm_medium,
+            acc.utm_campaign,
+            acc.country,
+            acc.region,
+            acc.city,
+            acc.browser,
+            acc.os,
+            acc.device,
+        ])?;
+    }
+
+    Ok(())
 }
 
 /// Rebuild all hourly rollup tables for a single `(site_id, hour_ts)` from `raw_events`
@@ -383,22 +885,36 @@ pub fn rebuild_hour_rollups(
     hour_ts: i64,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    rebuild_hour_rollups_in_tx(&tx, site_id, hour_ts)?;
+    rebuild_hour_rollups_in_tx_with_deltas(&tx, site_id, hour_ts, None)?;
     tx.commit()?;
     Ok(())
 }
 
-fn rebuild_hour_rollups_in_tx(
+fn rebuild_hour_rollups_in_tx_with_deltas(
     tx: &rusqlite::Transaction<'_>,
     site_id: &str,
     hour_ts: i64,
+    ai_deltas: Option<&[AiRollupDelta]>,
 ) -> rusqlite::Result<()> {
     let hour_end = hour_ts + 3600;
+
+    // Check whether this hour contains pre-V12 legacy AI rows (`basis IS NULL`).
+    // If so (and we have exact per-row deltas), preserve existing `stats_ai_crawlers_hourly`
+    // migrated `verified_hits`/`spoofed_hits` and apply only the changed-row deltas.
+    let preserve_legacy_ai = ai_deltas.is_some()
+        && tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM raw_events
+                 WHERE site_id = ?1 AND ts >= ?2 AND ts < ?3
+                   AND traffic_kind = 'ai_crawler' AND basis IS NULL
+             )",
+            params![site_id, hour_ts, hour_end],
+            |r| r.get::<_, i64>(0),
+        )? != 0;
 
     for table in [
         "stats_hourly",
         "stats_referrers_hourly",
-        "stats_ai_crawlers_hourly",
         "stats_bots_hourly",
         "stats_geo_hourly",
         "stats_events_hourly",
@@ -410,291 +926,302 @@ fn rebuild_hour_rollups_in_tx(
         tx.execute(&sql, params![site_id, hour_ts])?;
     }
 
-    #[allow(clippy::type_complexity)]
-    let raw_rows: Vec<(
-        String,
-        i64,
-        i64,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<String>,
-    )> = {
-        let mut stmt = tx.prepare_cached(
-            "SELECT path, status, bytes, referrer_host, traffic_kind, bot_name, ai_referral,
-                    country, region, city, browser, os, device,
-                    utm_source, utm_medium, utm_campaign, source, event_name, basis
-             FROM raw_events
-             WHERE site_id = ?1 AND ts >= ?2 AND ts < ?3",
+    if !preserve_legacy_ai {
+        tx.execute(
+            "DELETE FROM stats_ai_crawlers_hourly WHERE site_id = ?1 AND hour_ts = ?2",
+            params![site_id, hour_ts],
         )?;
-        let mapped = stmt.query_map(params![site_id, hour_ts, hour_end], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-                r.get(10)?,
-                r.get(11)?,
-                r.get(12)?,
-                r.get(13)?,
-                r.get(14)?,
-                r.get(15)?,
-                r.get(16)?,
-                r.get(17)?,
-                r.get(18)?,
-            ))
-        })?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    {
-        let mut hourly_stmt = tx.prepare_cached(
-            "INSERT INTO stats_hourly (
-                site_id, hour_ts, path, pageviews, hybrid_views, js_only_views, server_only_views
-             ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
-             ON CONFLICT(site_id, hour_ts, path) DO UPDATE SET
-                 pageviews = stats_hourly.pageviews + 1,
-                 hybrid_views = stats_hourly.hybrid_views + excluded.hybrid_views,
-                 js_only_views = stats_hourly.js_only_views + excluded.js_only_views,
-                 server_only_views = stats_hourly.server_only_views + excluded.server_only_views",
-        )?;
-        let mut ref_stmt = tx.prepare_cached(
-            "INSERT INTO stats_referrers_hourly (site_id, hour_ts, referrer_host, ai_referral, hits)
-             VALUES (?1, ?2, ?3, ?4, 1)
-             ON CONFLICT(site_id, hour_ts, referrer_host, ai_referral) DO UPDATE SET
-                 hits = stats_referrers_hourly.hits + 1",
-        )?;
-        let mut ai_crawler_stmt = tx.prepare_cached(
+    } else if let Some(deltas) = ai_deltas {
+        let mut delta_stmt = tx.prepare_cached(
             "INSERT INTO stats_ai_crawlers_hourly (
                 site_id, hour_ts, bot_name, status_class, hits, bytes,
                 verified_hits, spoofed_hits,
                 signed_hits, address_verified_hits, declared_hits, impersonated_hits
-             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(site_id, hour_ts, bot_name, status_class) DO UPDATE SET
-                 hits = stats_ai_crawlers_hourly.hits + 1,
-                 bytes = stats_ai_crawlers_hourly.bytes + excluded.bytes,
-                 verified_hits = stats_ai_crawlers_hourly.verified_hits + excluded.verified_hits,
-                 spoofed_hits = stats_ai_crawlers_hourly.spoofed_hits + excluded.spoofed_hits,
-                 signed_hits = stats_ai_crawlers_hourly.signed_hits + excluded.signed_hits,
-                 address_verified_hits = stats_ai_crawlers_hourly.address_verified_hits + excluded.address_verified_hits,
-                 declared_hits = stats_ai_crawlers_hourly.declared_hits + excluded.declared_hits,
-                 impersonated_hits = stats_ai_crawlers_hourly.impersonated_hits + excluded.impersonated_hits",
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(site_id, hour_ts, bot_name, status_class)
+             DO UPDATE SET
+                 hits = MAX(0, hits + excluded.hits),
+                 bytes = MAX(0, bytes + excluded.bytes),
+                 verified_hits = MAX(0, verified_hits + excluded.verified_hits),
+                 spoofed_hits = MAX(0, spoofed_hits + excluded.spoofed_hits),
+                 signed_hits = MAX(0, signed_hits + excluded.signed_hits),
+                 address_verified_hits = MAX(0, address_verified_hits + excluded.address_verified_hits),
+                 declared_hits = MAX(0, declared_hits + excluded.declared_hits),
+                 impersonated_hits = MAX(0, impersonated_hits + excluded.impersonated_hits)",
         )?;
-        let mut custom_event_stmt = tx.prepare_cached(
-            "INSERT INTO stats_events_hourly (site_id, hour_ts, event_name, hits)
-             VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT(site_id, hour_ts, event_name) DO UPDATE SET
-                 hits = stats_events_hourly.hits + 1",
+        for d in deltas {
+            delta_stmt.execute(params![
+                site_id,
+                hour_ts,
+                d.bot_name,
+                d.status_class,
+                d.hits_delta,
+                d.bytes_delta,
+                d.verified_delta,
+                d.spoofed_delta,
+                d.signed_delta,
+                d.address_verified_delta,
+                d.declared_delta,
+                d.impersonated_delta,
+            ])?;
+        }
+        tx.execute(
+            "DELETE FROM stats_ai_crawlers_hourly
+             WHERE site_id = ?1 AND hour_ts = ?2 AND hits <= 0",
+            params![site_id, hour_ts],
         )?;
-        let mut bot_stmt = tx.prepare_cached(
-            "INSERT INTO stats_bots_hourly (site_id, hour_ts, bot_name, hits)
-             VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT(site_id, hour_ts, bot_name) DO UPDATE SET
-                 hits = stats_bots_hourly.hits + 1",
-        )?;
-        let mut geo_stmt = tx.prepare_cached(
-            "INSERT INTO stats_geo_hourly (site_id, hour_ts, country, hits)
-             VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT(site_id, hour_ts, country) DO UPDATE SET
-                 hits = stats_geo_hourly.hits + 1",
-        )?;
-        let mut geo_loc_stmt = tx.prepare_cached(
-            "INSERT INTO stats_geo_locations_hourly (site_id, hour_ts, country, region, city, hits)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1)
-             ON CONFLICT(site_id, hour_ts, country, region, city) DO UPDATE SET
-                 hits = stats_geo_locations_hourly.hits + 1",
-        )?;
-        let mut client_stmt = tx.prepare_cached(
-            "INSERT INTO stats_clients_hourly (site_id, hour_ts, browser, os, device, hits)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1)
-             ON CONFLICT(site_id, hour_ts, browser, os, device) DO UPDATE SET
-                 hits = stats_clients_hourly.hits + 1",
-        )?;
-        let mut campaign_stmt = tx.prepare_cached(
-            "INSERT INTO stats_campaigns_hourly (site_id, hour_ts, utm_source, utm_medium, utm_campaign, hits)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1)
-             ON CONFLICT(site_id, hour_ts, utm_source, utm_medium, utm_campaign) DO UPDATE SET
-                 hits = stats_campaigns_hourly.hits + 1",
-        )?;
+    }
 
-        let mut unrecognised_signers: HashSet<String> = HashSet::new();
+    let mut hourly_stmt = tx.prepare_cached(
+        "INSERT INTO stats_hourly (site_id, hour_ts, path, pageviews, hybrid_views, js_only_views, server_only_views)
+         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
+         ON CONFLICT(site_id, hour_ts, path)
+         DO UPDATE SET
+             pageviews = pageviews + 1,
+             hybrid_views = hybrid_views + excluded.hybrid_views,
+             js_only_views = js_only_views + excluded.js_only_views,
+             server_only_views = server_only_views + excluded.server_only_views",
+    )?;
 
-        for (
-            path,
-            status,
-            bytes,
-            referrer_host,
-            traffic_kind,
-            bot_name,
-            ai_referral,
-            country,
-            region,
-            city,
-            browser,
-            os,
-            device,
-            utm_source,
-            utm_medium,
-            utm_campaign,
-            source,
-            event_name,
-            basis_raw,
-        ) in raw_rows
-        {
-            let basis = basis_raw
-                .as_deref()
-                .and_then(ClassificationBasis::from_str_opt);
+    let mut ref_stmt = tx.prepare_cached(
+        "INSERT INTO stats_referrers_hourly (site_id, hour_ts, referrer_host, ai_referral, hits)
+         VALUES (?1, ?2, ?3, ?4, 1)
+         ON CONFLICT(site_id, hour_ts, referrer_host, ai_referral)
+         DO UPDATE SET hits = hits + 1",
+    )?;
 
-            match traffic_kind.as_str() {
-                "human" => {
+    let mut ai_crawler_stmt = tx.prepare_cached(
+        "INSERT INTO stats_ai_crawlers_hourly (
+            site_id, hour_ts, bot_name, status_class, hits, bytes,
+            verified_hits, spoofed_hits,
+            signed_hits, address_verified_hits, declared_hits, impersonated_hits
+         )
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(site_id, hour_ts, bot_name, status_class)
+         DO UPDATE SET
+             hits = hits + 1,
+             bytes = bytes + excluded.bytes,
+             verified_hits = verified_hits + excluded.verified_hits,
+             spoofed_hits = spoofed_hits + excluded.spoofed_hits,
+             signed_hits = signed_hits + excluded.signed_hits,
+             address_verified_hits = address_verified_hits + excluded.address_verified_hits,
+             declared_hits = declared_hits + excluded.declared_hits,
+             impersonated_hits = impersonated_hits + excluded.impersonated_hits",
+    )?;
+
+    let mut bot_stmt = tx.prepare_cached(
+        "INSERT INTO stats_bots_hourly (site_id, hour_ts, bot_name, hits)
+         VALUES (?1, ?2, ?3, 1)
+         ON CONFLICT(site_id, hour_ts, bot_name)
+         DO UPDATE SET hits = hits + 1",
+    )?;
+
+    let mut geo_stmt = tx.prepare_cached(
+        "INSERT INTO stats_geo_hourly (site_id, hour_ts, country, hits)
+         VALUES (?1, ?2, ?3, 1)
+         ON CONFLICT(site_id, hour_ts, country)
+         DO UPDATE SET hits = hits + 1",
+    )?;
+
+    let mut geo_loc_stmt = tx.prepare_cached(
+        "INSERT INTO stats_geo_locations_hourly (site_id, hour_ts, country, region, city, hits)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1)
+         ON CONFLICT(site_id, hour_ts, country, region, city)
+         DO UPDATE SET hits = hits + 1",
+    )?;
+
+    let mut client_stmt = tx.prepare_cached(
+        "INSERT INTO stats_clients_hourly (site_id, hour_ts, browser, os, device, hits)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1)
+         ON CONFLICT(site_id, hour_ts, browser, os, device)
+         DO UPDATE SET hits = hits + 1",
+    )?;
+
+    let mut campaign_stmt = tx.prepare_cached(
+        "INSERT INTO stats_campaigns_hourly (site_id, hour_ts, utm_source, utm_medium, utm_campaign, hits)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1)
+         ON CONFLICT(site_id, hour_ts, utm_source, utm_medium, utm_campaign)
+         DO UPDATE SET hits = hits + 1",
+    )?;
+
+    let mut custom_event_stmt = tx.prepare_cached(
+        "INSERT INTO stats_events_hourly (site_id, hour_ts, event_name, hits)
+         VALUES (?1, ?2, ?3, 1)
+         ON CONFLICT(site_id, hour_ts, event_name)
+         DO UPDATE SET hits = hits + 1",
+    )?;
+
+    // Stream rows directly from SQLite (O(1) memory per hour).
+    let mut sel_stmt = tx.prepare_cached(
+        "SELECT path, status, bytes, referrer_host, traffic_kind, bot_name, ai_referral,
+                country, region, city, browser, os, device,
+                utm_source, utm_medium, utm_campaign, source, event_name, basis
+         FROM raw_events
+         WHERE site_id = ?1 AND ts >= ?2 AND ts < ?3
+         ORDER BY id ASC",
+    )?;
+
+    let mut unrecognised_signers: HashSet<String> = HashSet::new();
+    let mut rows = sel_stmt.query(params![site_id, hour_ts, hour_end])?;
+
+    while let Some(r) = rows.next()? {
+        let path: String = r.get(0)?;
+        let status: i64 = r.get(1)?;
+        let bytes: i64 = r.get(2)?;
+        let referrer_host: Option<String> = r.get(3)?;
+        let traffic_kind: String = r.get(4)?;
+        let bot_name: Option<String> = r.get(5)?;
+        let ai_referral: Option<String> = r.get(6)?;
+        let country: Option<String> = r.get(7)?;
+        let region: Option<String> = r.get(8)?;
+        let city: Option<String> = r.get(9)?;
+        let browser: Option<String> = r.get(10)?;
+        let os: Option<String> = r.get(11)?;
+        let device: Option<String> = r.get(12)?;
+        let utm_source: Option<String> = r.get(13)?;
+        let utm_medium: Option<String> = r.get(14)?;
+        let utm_campaign: Option<String> = r.get(15)?;
+        let source: String = r.get(16)?;
+        let event_name: Option<String> = r.get(17)?;
+        let basis_raw: Option<String> = r.get(18)?;
+        let basis = basis_raw
+            .as_deref()
+            .and_then(ClassificationBasis::from_str_opt);
+
+        match traffic_kind.as_str() {
+            "human" => {
+                if is_human_excluded(status, &source) {
+                    continue;
+                }
+                if let Some(ref ev_name) = event_name {
+                    custom_event_stmt.execute(params![site_id, hour_ts, ev_name])?;
+                } else {
                     let is_server_like = source == "server" || source == "pixel";
-                    if status >= 500
-                        || ((status >= 400 || ((300..400).contains(&status) && status != 304))
-                            && is_server_like)
-                    {
-                        continue;
-                    }
-                    if let Some(ref ev_name) = event_name {
-                        custom_event_stmt.execute(params![site_id, hour_ts, ev_name])?;
-                    } else {
-                        let hybrid = (source == "hybrid") as i64;
-                        let js_only = (source == "js") as i64;
-                        let server_only = is_server_like as i64;
-                        hourly_stmt.execute(params![
+                    let hybrid = (source == "hybrid") as i64;
+                    let js_only = (source == "js") as i64;
+                    let server_only = is_server_like as i64;
+                    hourly_stmt.execute(params![
+                        site_id,
+                        hour_ts,
+                        path,
+                        hybrid,
+                        js_only,
+                        server_only,
+                    ])?;
+
+                    if let Some(ref host) = referrer_host {
+                        ref_stmt.execute(params![
                             site_id,
                             hour_ts,
-                            path,
-                            hybrid,
-                            js_only,
-                            server_only,
+                            host,
+                            ai_referral.as_deref().unwrap_or(""),
                         ])?;
+                    } else if let Some(ref ai_ref) = ai_referral {
+                        ref_stmt.execute(params![site_id, hour_ts, "(direct)", ai_ref])?;
+                    }
 
-                        if let Some(ref host) = referrer_host {
-                            ref_stmt.execute(params![
-                                site_id,
-                                hour_ts,
-                                host,
-                                ai_referral.as_deref().unwrap_or(""),
-                            ])?;
-                        } else if let Some(ref ai_ref) = ai_referral {
-                            ref_stmt.execute(params![site_id, hour_ts, "(direct)", ai_ref])?;
-                        }
+                    if let Some(ref cc) = country {
+                        geo_stmt.execute(params![site_id, hour_ts, cc])?;
+                        geo_loc_stmt.execute(params![
+                            site_id,
+                            hour_ts,
+                            cc,
+                            region.as_deref().unwrap_or(""),
+                            city.as_deref().unwrap_or(""),
+                        ])?;
+                    }
 
-                        if let Some(ref cc) = country {
-                            geo_stmt.execute(params![site_id, hour_ts, cc])?;
-                            geo_loc_stmt.execute(params![
-                                site_id,
-                                hour_ts,
-                                cc,
-                                region.as_deref().unwrap_or(""),
-                                city.as_deref().unwrap_or(""),
-                            ])?;
-                        }
+                    if browser.is_some() || os.is_some() || device.is_some() {
+                        client_stmt.execute(params![
+                            site_id,
+                            hour_ts,
+                            browser.as_deref().unwrap_or(""),
+                            os.as_deref().unwrap_or(""),
+                            device.as_deref().unwrap_or(""),
+                        ])?;
+                    }
 
-                        if browser.is_some() || os.is_some() || device.is_some() {
-                            client_stmt.execute(params![
-                                site_id,
-                                hour_ts,
-                                browser.as_deref().unwrap_or(""),
-                                os.as_deref().unwrap_or(""),
-                                device.as_deref().unwrap_or(""),
-                            ])?;
-                        }
-
-                        if utm_source.is_some() || utm_medium.is_some() || utm_campaign.is_some() {
-                            campaign_stmt.execute(params![
-                                site_id,
-                                hour_ts,
-                                utm_source.as_deref().unwrap_or(""),
-                                utm_medium.as_deref().unwrap_or(""),
-                                utm_campaign.as_deref().unwrap_or(""),
-                            ])?;
-                        }
+                    if utm_source.is_some() || utm_medium.is_some() || utm_campaign.is_some() {
+                        campaign_stmt.execute(params![
+                            site_id,
+                            hour_ts,
+                            utm_source.as_deref().unwrap_or(""),
+                            utm_medium.as_deref().unwrap_or(""),
+                            utm_campaign.as_deref().unwrap_or(""),
+                        ])?;
                     }
                 }
-                "ai_crawler" => {
+            }
+            "ai_crawler" => {
+                if preserve_legacy_ai {
+                    continue;
+                }
+                let status_class = (status / 100) * 100;
+                let eff_basis = match basis {
+                    Some(
+                        b @ (ClassificationBasis::Signed
+                        | ClassificationBasis::AddressVerified
+                        | ClassificationBasis::Declared
+                        | ClassificationBasis::Impersonated),
+                    ) => b,
+                    _ => ClassificationBasis::Declared,
+                };
+                let signed = (eff_basis == ClassificationBasis::Signed) as i64;
+                let addr_ver = (eff_basis == ClassificationBasis::AddressVerified) as i64;
+                let declared = (eff_basis == ClassificationBasis::Declared) as i64;
+                let impersonated = (eff_basis == ClassificationBasis::Impersonated) as i64;
+                let verified = (signed > 0 || addr_ver > 0) as i64;
+                let spoofed = impersonated;
+                ai_crawler_stmt.execute(params![
+                    site_id,
+                    hour_ts,
+                    bot_name.as_deref().unwrap_or("UnknownAI"),
+                    status_class,
+                    bytes,
+                    verified,
+                    spoofed,
+                    signed,
+                    addr_ver,
+                    declared,
+                    impersonated,
+                ])?;
+            }
+            _ => {
+                if basis == Some(ClassificationBasis::Impersonated) {
+                    if preserve_legacy_ai {
+                        continue;
+                    }
                     let status_class = (status / 100) * 100;
-                    let eff_basis = match basis {
-                        Some(
-                            b @ (ClassificationBasis::Signed
-                            | ClassificationBasis::AddressVerified
-                            | ClassificationBasis::Declared
-                            | ClassificationBasis::Impersonated),
-                        ) => b,
-                        _ => ClassificationBasis::Declared,
-                    };
-                    let signed = (eff_basis == ClassificationBasis::Signed) as i64;
-                    let addr_ver = (eff_basis == ClassificationBasis::AddressVerified) as i64;
-                    let declared = (eff_basis == ClassificationBasis::Declared) as i64;
-                    let impersonated = (eff_basis == ClassificationBasis::Impersonated) as i64;
-                    let verified = (signed > 0 || addr_ver > 0) as i64;
-                    let spoofed = impersonated;
+                    let raw_name = bot_name.as_deref().unwrap_or("UnknownAI");
+                    let canonical = raw_name.strip_prefix("Impersonating ").unwrap_or(raw_name);
                     ai_crawler_stmt.execute(params![
                         site_id,
                         hour_ts,
-                        bot_name.as_deref().unwrap_or("UnknownAI"),
+                        canonical,
                         status_class,
                         bytes,
-                        verified,
-                        spoofed,
-                        signed,
-                        addr_ver,
-                        declared,
-                        impersonated,
+                        0i64,
+                        1i64,
+                        0i64,
+                        0i64,
+                        0i64,
+                        1i64,
                     ])?;
-                }
-                _ => {
-                    if basis == Some(ClassificationBasis::Impersonated) {
-                        let status_class = (status / 100) * 100;
-                        let raw_name = bot_name.as_deref().unwrap_or("UnknownAI");
-                        let canonical = raw_name.strip_prefix("Impersonating ").unwrap_or(raw_name);
-                        ai_crawler_stmt.execute(params![
-                            site_id,
-                            hour_ts,
-                            canonical,
-                            status_class,
-                            bytes,
-                            0i64,
-                            1i64,
-                            0i64,
-                            0i64,
-                            0i64,
-                            1i64,
-                        ])?;
-                    } else {
-                        let mut label = bot_name.unwrap_or_else(|| "UnknownBot".to_string());
-                        if basis == Some(ClassificationBasis::UnverifiedSignature)
-                            && label.starts_with("Unrecognised signed agent (")
-                            && label != "Unrecognised signed agent (other)"
-                            && !unrecognised_signers.contains(&label)
-                        {
-                            if unrecognised_signers.len() >= MAX_UNRECOGNISED_SIGNERS_PER_SITE_HOUR
-                            {
-                                label = "Unrecognised signed agent (other)".to_string();
-                            } else {
-                                unrecognised_signers.insert(label.clone());
-                            }
+                } else {
+                    let mut label = bot_name.unwrap_or_else(|| "UnknownBot".to_string());
+                    if basis == Some(ClassificationBasis::UnverifiedSignature)
+                        && label.starts_with("Unrecognised signed agent (")
+                        && label != "Unrecognised signed agent (other)"
+                        && !unrecognised_signers.contains(&label)
+                    {
+                        if unrecognised_signers.len() >= MAX_UNRECOGNISED_SIGNERS_PER_SITE_HOUR {
+                            label = "Unrecognised signed agent (other)".to_string();
+                        } else {
+                            unrecognised_signers.insert(label.clone());
                         }
-                        bot_stmt.execute(params![site_id, hour_ts, label])?;
                     }
+                    bot_stmt.execute(params![site_id, hour_ts, label])?;
                 }
             }
         }

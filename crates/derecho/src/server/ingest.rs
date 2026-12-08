@@ -464,6 +464,7 @@ pub async fn handle_js_event(
     State(state): State<AppState>,
     Extension(limiter): Extension<Arc<BeaconRateLimiter>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -477,11 +478,16 @@ pub async fn handle_js_event(
     if !origin_allowed_for_site(&headers, &site_entry.domains, false) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let req_target = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
     enqueue_client_hit(
         &state,
         &limiter,
         addr,
         &headers,
+        req_target,
         payload.s,
         &payload.p,
         payload.r.as_deref(),
@@ -505,6 +511,7 @@ pub async fn handle_pixel(
     State(state): State<AppState>,
     Extension(limiter): Extension<Arc<BeaconRateLimiter>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Query(q): Query<PixelQuery>,
 ) -> Response {
@@ -520,11 +527,16 @@ pub async fn handle_pixel(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
     });
+    let req_target = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
     let status = enqueue_client_hit(
         &state,
         &limiter,
         addr,
         &headers,
+        req_target,
         q.s,
         &q.p,
         referer.as_deref(),
@@ -571,6 +583,7 @@ fn enqueue_client_hit(
     limiter: &BeaconRateLimiter,
     addr: SocketAddr,
     headers: &HeaderMap,
+    req_target_uri: &str,
     site_id: String,
     raw_path: &str,
     raw_referer: Option<&str>,
@@ -661,11 +674,7 @@ fn enqueue_client_hit(
         headers.get(header::HOST).and_then(|v| v.to_str().ok()),
         Some(req_method),
         Some(req_scheme),
-        Some(if source == EventSource::Pixel {
-            "/t.gif"
-        } else {
-            "/d"
-        }),
+        Some(req_target_uri),
     );
 
     if ev.traffic_kind == TrafficKind::Human

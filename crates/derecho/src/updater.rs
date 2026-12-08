@@ -9,8 +9,8 @@ use derecho_core::geo::{GeoIpHolder, GeoIpResolver};
 use derecho_core::storage::SqliteStore;
 use derecho_core::storage::reclassify::ReclassifyOptions;
 use derecho_core::webbotauth::{
-    SignerKeySet, current_signer_key_set, parse_jwk_directory, replace_signer_key_set,
-    update_host_signer_keys,
+    SignerKeySet, clear_host_signer_keys, current_signer_key_set, parse_jwk_directory,
+    replace_signer_key_set, update_host_signer_keys,
 };
 use flate2::read::GzDecoder;
 use rand::Rng;
@@ -292,6 +292,19 @@ pub async fn refresh_catalog_feed_with_key(
 
     let mut catalog: AgentCatalog = serde_json::from_slice(&body_bytes)
         .map_err(|e| anyhow::anyhow!("failed to parse verified agent catalog JSON: {e}"))?;
+    let active_full = catalog_version();
+    let active_base = active_full.split('+').next().unwrap_or(&active_full);
+    let incoming_base = catalog
+        .version
+        .split('+')
+        .next()
+        .unwrap_or(&catalog.version);
+    if incoming_base == active_base {
+        return Ok(active_full);
+    }
+    if !version_is_newer(incoming_base, active_base) {
+        anyhow::bail!("refusing agent catalog downgrade from {active_base} to {incoming_base}");
+    }
     if catalog.updated_ts.is_none() {
         catalog.updated_ts = Some(Utc::now().timestamp());
     }
@@ -377,6 +390,7 @@ pub async fn refresh_signer_key_directories(cache_path: Option<&Path>) -> anyhow
 
     let now = Utc::now().timestamp();
     let mut updated_total = 0usize;
+    let mut cleared_any = false;
     for host in &hosts {
         let url = format!("https://{host}/.well-known/http-message-signatures-directory");
         match client.get(&url).send().await {
@@ -390,7 +404,12 @@ pub async fn refresh_signer_key_directories(cache_path: Option<&Path>) -> anyhow
                             updated_total += update_host_signer_keys(host, keys, now);
                         }
                         Ok(_) => {
-                            tracing::debug!(signer = %host, "signer JWK directory had no Ed25519 keys");
+                            if clear_host_signer_keys(host, now) {
+                                cleared_any = true;
+                                tracing::info!(signer = %host, "revoked cached signer keys after empty JWK directory");
+                            } else {
+                                tracing::debug!(signer = %host, "signer JWK directory had no Ed25519 keys");
+                            }
                         }
                         Err(e) => {
                             tracing::debug!(signer = %host, error = %e, "failed parsing signer JWK directory");
@@ -410,7 +429,7 @@ pub async fn refresh_signer_key_directories(cache_path: Option<&Path>) -> anyhow
         }
     }
 
-    if updated_total > 0
+    if (updated_total > 0 || cleared_any)
         && let Some(path) = cache_path
         && let Ok(json) = serde_json::to_vec(&current_signer_key_set())
     {

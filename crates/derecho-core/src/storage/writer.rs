@@ -2,7 +2,7 @@ use crate::classify::apply_hub_authority;
 use crate::dedup::{BurstScannerDetector, SlidingDeduplicator};
 use crate::hash::utc_day;
 use crate::storage::migrations::apply_migrations;
-use crate::storage::reclassify::{ReclassifyOptions, ReclassifyReport, reclassify_events};
+use crate::storage::reclassify::{ReclassifyOptions, ReclassifyReport, ReclassifySession};
 use crate::wire::{ClassificationBasis, EventSource, IngestEvent, TrafficKind};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -173,8 +173,18 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
         tracing::warn!(error = %e, "failed initial raw_events retention prune");
     }
 
+    #[allow(clippy::type_complexity)]
+    let mut active_reclassify: Option<(
+        ReclassifySession,
+        Option<SyncSender<Result<ReclassifyReport, String>>>,
+    )> = None;
+
     loop {
-        let timeout = flush_interval.saturating_sub(last_flush.elapsed());
+        let timeout = if active_reclassify.is_some() {
+            Duration::ZERO
+        } else {
+            flush_interval.saturating_sub(last_flush.elapsed())
+        };
         match rx.recv_timeout(timeout) {
             Ok(WriterMsg::Events(events)) => {
                 let now_ts = Utc::now().timestamp();
@@ -246,25 +256,10 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
                 flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
                 last_flush = Instant::now();
                 last_dedup_drain = Instant::now();
-                let res = reclassify_events(&mut conn, &opts).map_err(|e| e.to_string());
-                match &res {
-                    Ok(report) if report.changed > 0 => {
-                        tracing::info!(
-                            scanned = report.scanned,
-                            changed = report.changed,
-                            hours = report.affected_hours,
-                            version = %report.target_catalog_version,
-                            "catalog reclassification complete"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "catalog reclassification failed");
-                    }
-                    _ => {}
+                if let Some((_, Some(prev_reply))) = active_reclassify.take() {
+                    let _ = prev_reply.send(Err("superseded by newer reclassify request".into()));
                 }
-                if let Some(tx) = reply {
-                    let _ = tx.send(res);
-                }
+                active_reclassify = Some((ReclassifySession::new(opts), reply));
             }
             Ok(WriterMsg::Shutdown(done)) => {
                 for mut ready in dedup.drain_all() {
@@ -276,6 +271,38 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
+                if let Some((mut session, reply)) = active_reclassify.take() {
+                    match session.step(&mut conn) {
+                        Ok(true) => {
+                            active_reclassify = Some((session, reply));
+                        }
+                        Ok(false) => {
+                            let report = session.into_report();
+                            if report.changed > 0 {
+                                tracing::info!(
+                                    scanned = report.scanned,
+                                    changed = report.changed,
+                                    hours = report.affected_hours,
+                                    version = %report.target_catalog_version,
+                                    "catalog reclassification complete"
+                                );
+                            }
+                            if let Some(tx) = reply {
+                                let _ = tx.send(Ok(report));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            tracing::warn!(error = %msg, "catalog reclassification failed");
+                            if let Some(tx) = reply {
+                                let _ = tx.send(Err(msg));
+                            }
+                        }
+                    }
+                    if last_flush.elapsed() < flush_interval {
+                        continue;
+                    }
+                }
                 let now_ts = Utc::now().timestamp();
                 for mut ready in dedup.drain_expired(now_ts) {
                     burst.observe_and_classify(&mut ready);

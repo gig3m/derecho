@@ -85,6 +85,7 @@ fn resolve_authorized_site(
 async fn handle_agent_js_event(
     State(state): State<AgentListenerState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -100,10 +101,15 @@ async fn handle_agent_js_event(
     let Some(site_id) = resolve_authorized_site(&cfg, &headers, &payload.s) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let req_target = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
     enqueue_local_beacon(
         &state,
         connect_info.map(|e| e.0.0.ip()),
         &headers,
+        req_target,
         site_id,
         &payload.p,
         payload.r.as_deref(),
@@ -116,6 +122,7 @@ async fn handle_agent_js_event(
 async fn handle_agent_pixel(
     State(state): State<AgentListenerState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Query(q): Query<PixelQuery>,
 ) -> Response {
@@ -130,10 +137,15 @@ async fn handle_agent_pixel(
     let referer =
         q.r.as_deref()
             .or_else(|| headers.get(header::REFERER).and_then(|v| v.to_str().ok()));
+    let req_target = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
     let status = enqueue_local_beacon(
         &state,
         connect_info.map(|e| e.0.0.ip()),
         &headers,
+        req_target,
         site_id,
         &q.p,
         referer,
@@ -161,6 +173,7 @@ fn enqueue_local_beacon(
     state: &AgentListenerState,
     peer_ip: Option<std::net::IpAddr>,
     headers: &HeaderMap,
+    req_target_uri: &str,
     site_id: String,
     raw_path: &str,
     raw_referer: Option<&str>,
@@ -248,11 +261,7 @@ fn enqueue_local_beacon(
         headers.get(header::HOST).and_then(|v| v.to_str().ok()),
         Some(req_method),
         Some(req_scheme),
-        Some(if source == EventSource::Pixel {
-            "/t.gif"
-        } else {
-            "/_d"
-        }),
+        Some(req_target_uri),
     );
 
     match state.tx.try_send(ev) {

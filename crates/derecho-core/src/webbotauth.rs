@@ -10,6 +10,8 @@ use std::sync::{LazyLock, RwLock};
 
 /// Clock skew allowance for `created` / `expires` evaluated against `event_ts`.
 pub const CLOCK_SKEW_SECS: i64 = 60;
+/// Maximum allowed validity window (`expires - created`) for Web Bot Auth signatures.
+pub const MAX_VALIDITY_SECS: i64 = 3600;
 /// Maximum Ed25519 keys retained per signer host.
 pub const MAX_KEYS_PER_SIGNER: usize = 64;
 
@@ -56,12 +58,29 @@ impl SignerKeySet {
         keys.iter().find(|k| k.matches_keyid(keyid))
     }
 
+    pub fn has_host_keys(&self, signer_host: &str) -> bool {
+        self.by_host
+            .get(signer_host)
+            .is_some_and(|keys| !keys.is_empty())
+    }
+
     pub fn insert_host_keys(&mut self, signer_host: String, mut keys: Vec<SignerKey>, ts: i64) {
         keys.truncate(MAX_KEYS_PER_SIGNER);
         if !keys.is_empty() {
             self.by_host.insert(signer_host, keys);
             self.updated_ts = Some(ts);
         }
+    }
+
+    pub fn clear_host_keys(&mut self, signer_host: &str, ts: i64) -> bool {
+        let removed = self
+            .by_host
+            .remove(signer_host)
+            .is_some_and(|k| !k.is_empty());
+        if removed {
+            self.updated_ts = Some(ts);
+        }
+        removed
     }
 }
 
@@ -81,6 +100,18 @@ pub fn update_host_signer_keys(signer_host: &str, keys: Vec<SignerKey>, updated_
         guard.insert_host_keys(host, keys, updated_ts);
     }
     count
+}
+
+/// Revoke/clear all cached keys for a signer host when its directory successfully returns no keys.
+/// Returns `true` if previously cached keys were removed.
+pub fn clear_host_signer_keys(signer_host: &str, updated_ts: i64) -> bool {
+    let Some(host) = normalize_signer_host(signer_host) else {
+        return false;
+    };
+    ACTIVE_SIGNER_KEYS
+        .write()
+        .map(|mut guard| guard.clear_host_keys(&host, updated_ts))
+        .unwrap_or(false)
 }
 
 /// Replace the entire global key cache (e.g. from disk cache on startup).
@@ -255,7 +286,7 @@ pub fn verify_web_bot_auth(
         };
 
         let Some(ref keyid) = input.keyid else {
-            fallback_outcome.get_or_insert(VerificationOutcome::Unverified {
+            fallback_outcome = Some(VerificationOutcome::Invalid {
                 signer_host: Some(host),
                 reason: "missing_keyid",
             });
@@ -263,10 +294,19 @@ pub fn verify_web_bot_auth(
         };
 
         let Some(signer_key) = keys.find_key(&host, keyid) else {
-            fallback_outcome.get_or_insert(VerificationOutcome::Unverified {
-                signer_host: Some(host),
-                reason: "unknown_key",
-            });
+            if keys.has_host_keys(&host) {
+                // We have this catalog signer's key directory, and the claimed keyid is not in it.
+                fallback_outcome = Some(VerificationOutcome::Invalid {
+                    signer_host: Some(host),
+                    reason: "unknown_key",
+                });
+            } else {
+                // Keys for this signer have not been loaded yet (offline/first boot).
+                fallback_outcome.get_or_insert(VerificationOutcome::Unverified {
+                    signer_host: Some(host),
+                    reason: "keys_not_loaded",
+                });
+            }
             continue;
         };
 
@@ -279,28 +319,36 @@ pub fn verify_web_bot_auth(
             continue;
         }
 
-        // Check validity window against the event's own timestamp (with clock skew allowance).
-        if let (Some(created), Some(expires)) = (input.created, input.expires)
-            && created > expires
-        {
+        // Web Bot Auth requires a bounded `created`..`expires` validity window.
+        let (Some(created), Some(expires)) = (input.created, input.expires) else {
+            fallback_outcome = Some(VerificationOutcome::Invalid {
+                signer_host: Some(host),
+                reason: "missing_validity_window",
+            });
+            continue;
+        };
+        if created > expires {
             fallback_outcome = Some(VerificationOutcome::Invalid {
                 signer_host: Some(host),
                 reason: "invalid_validity_window",
             });
             continue;
         }
-        if let Some(created) = input.created
-            && created > event_ts + CLOCK_SKEW_SECS
-        {
+        if expires.saturating_sub(created) > MAX_VALIDITY_SECS {
+            fallback_outcome = Some(VerificationOutcome::Invalid {
+                signer_host: Some(host),
+                reason: "validity_window_too_long",
+            });
+            continue;
+        }
+        if created > event_ts + CLOCK_SKEW_SECS {
             fallback_outcome = Some(VerificationOutcome::Invalid {
                 signer_host: Some(host),
                 reason: "created_in_future",
             });
             continue;
         }
-        if let Some(expires) = input.expires
-            && event_ts > expires + CLOCK_SKEW_SECS
-        {
+        if event_ts > expires + CLOCK_SKEW_SECS {
             fallback_outcome = Some(VerificationOutcome::Invalid {
                 signer_host: Some(host),
                 reason: "expired",
