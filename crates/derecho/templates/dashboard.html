@@ -88,33 +88,47 @@
 
     {% let readers_total = report.audience.people + report.audience.assistants + report.audience.crawlers %}
     {% if readers_total > 0 %}
-    <section class="briefing-panel" aria-label="Audience and notable changes">
-      <div class="briefing-head">
-        <span class="briefing-title">Who read the site</span>
-        <span class="muted mono">{% if report.audience.junk > 0 %}{{ self.num(report.audience.junk) }} junk filtered{% else %}{{ self.num(readers_total) }} reads{% endif %}</span>
-      </div>
-      <div class="audience-bar" role="img" aria-label="People {{ report.audience.people }}, Assistants {{ report.audience.assistants }}, Crawlers {{ report.audience.crawlers }}">
-        {% if report.audience.people > 0 %}<span class="aud-seg aud-people" style="flex-grow: {{ report.audience.people }}"></span>{% endif %}
-        {% if report.audience.assistants > 0 %}<span class="aud-seg aud-assistants" style="flex-grow: {{ report.audience.assistants }}"></span>{% endif %}
-        {% if report.audience.crawlers > 0 %}<span class="aud-seg aud-crawlers" style="flex-grow: {{ report.audience.crawlers }}"></span>{% endif %}
-      </div>
-      <div class="audience-legend">
-        <span><span class="swatch human"></span>{% if is_log_only %}Unverified{% else %}People{% endif %} <strong>{{ self.num(report.audience.people) }}</strong></span>
-        <span><span class="swatch aud-ok"></span>Assistants <strong>{{ self.num(report.audience.assistants) }}</strong></span>
-        <span><span class="swatch ai"></span>Crawlers <strong>{{ self.num(report.audience.crawlers) }}</strong></span>
-      </div>
-      {% if !report.changes.is_empty() %}
-      <div class="briefing-changes">
-        {% for c in report.changes %}
-        <div class="change-row">
-          <span class="change-dir {% if c.direction == "up" %}delta-up{% else if c.direction == "down" %}delta-down{% else %}muted{% endif %}">{% if c.direction == "up" %}&#8599;{% else if c.direction == "down" %}&#8600;{% else %}&mdash;{% endif %}</span>
-          <span class="change-headline">{{ c.headline }}</span>
-          {% if !c.detail.is_empty() %}<span class="muted">· {{ c.detail }}</span>{% endif %}
+    <details class="briefing-panel" id="insight-panel" open aria-label="Insight: audience and notable changes">
+      <summary class="briefing-head">
+        <span class="briefing-title-group">
+          <svg class="briefing-sparkle" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 2L14.3 8.2L20.5 10.5L14.3 12.8L12 19L9.7 12.8L3.5 10.5L9.7 8.2L12 2Z" fill="currentColor" />
+            <path d="M19 15L19.9 17.4L22.3 18.3L19.9 19.2L19 21.6L18.1 19.2L15.7 18.3L18.1 17.4L19 15Z" fill="currentColor" opacity="0.7" />
+          </svg>
+          <span class="briefing-title">Insight</span>
+          <span class="briefing-collapsed-summary muted mono">· {% if report.changes.is_empty() %}Within normal range{% else %}{{ report.changes.len() }} notable {% if report.changes.len() == 1 %}change{% else %}changes{% endif %}{% endif %}</span>
+        </span>
+        <span class="briefing-head-right">
+          <span class="muted mono">{% if report.audience.junk > 0 %}{{ self.num(report.audience.junk) }} junk filtered{% else %}{{ self.num(readers_total) }} reads{% endif %}</span>
+          <svg class="briefing-chevron" width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M5 7.5L10 12.5L15 7.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </span>
+      </summary>
+      <div class="briefing-body">
+        <div class="audience-bar" role="img" aria-label="People {{ report.audience.people }}, Assistants {{ report.audience.assistants }}, Crawlers {{ report.audience.crawlers }}">
+          {% if report.audience.people > 0 %}<span class="aud-seg aud-people" style="flex-grow: {{ report.audience.people }}"></span>{% endif %}
+          {% if report.audience.assistants > 0 %}<span class="aud-seg aud-assistants" style="flex-grow: {{ report.audience.assistants }}"></span>{% endif %}
+          {% if report.audience.crawlers > 0 %}<span class="aud-seg aud-crawlers" style="flex-grow: {{ report.audience.crawlers }}"></span>{% endif %}
         </div>
-        {% endfor %}
+        <div class="audience-legend">
+          <span><span class="swatch human"></span>{% if is_log_only %}Unverified{% else %}People{% endif %} <strong>{{ self.num(report.audience.people) }}</strong></span>
+          <span><span class="swatch aud-ok"></span>Assistants <strong>{{ self.num(report.audience.assistants) }}</strong></span>
+          <span><span class="swatch ai"></span>Crawlers <strong>{{ self.num(report.audience.crawlers) }}</strong></span>
+        </div>
+        {% if !report.changes.is_empty() %}
+        <div class="briefing-changes">
+          {% for c in report.changes %}
+          <div class="change-row">
+            <span class="change-dir {% if c.direction == "up" %}delta-up{% else if c.direction == "down" %}delta-down{% else %}muted{% endif %}">{% if c.direction == "up" %}&#8599;{% else if c.direction == "down" %}&#8600;{% else %}&mdash;{% endif %}</span>
+            <span class="change-headline">{{ c.headline }}</span>
+            {% if !c.detail.is_empty() %}<span class="muted">· {{ c.detail }}</span>{% endif %}
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
       </div>
-      {% endif %}
-    </section>
+    </details>
     {% endif %}
 
     <section class="stage" aria-label="Traffic overview">

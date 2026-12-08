@@ -779,4 +779,26 @@
       }
     });
   }
+
+  // Persist Insight panel collapsed/expanded state across reloads.
+  const insightPanel = document.getElementById("insight-panel");
+  if (insightPanel) {
+    try {
+      if (window.localStorage.getItem("derecho_insights_open") === "0") {
+        insightPanel.removeAttribute("open");
+      }
+    } catch (_) {
+      // ignore storage errors in private browsing
+    }
+    insightPanel.addEventListener("toggle", () => {
+      try {
+        window.localStorage.setItem(
+          "derecho_insights_open",
+          insightPanel.hasAttribute("open") ? "1" : "0"
+        );
+      } catch (_) {
+        // ignore storage errors
+      }
+    });
+  }
 })();

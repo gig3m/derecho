@@ -1633,16 +1633,17 @@ canvas.sparkline {
   background: var(--border);
 }
 
-/* Briefing Strip (Who read the site + What's different) */
+/* Briefing Strip (Collapsible Insight Panel: Audience + What's different) */
 .briefing-panel {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 16px 20px;
+  padding: 12px 20px;
   margin-bottom: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+}
+
+.briefing-panel[open] {
+  padding: 16px 20px;
 }
 
 .briefing-head {
@@ -1651,11 +1652,61 @@ canvas.sparkline {
   justify-content: space-between;
   gap: 12px;
   font-size: var(--text-sm);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.briefing-head::-webkit-details-marker {
+  display: none;
+}
+
+.briefing-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.briefing-sparkle {
+  color: var(--ai);
+  flex-shrink: 0;
 }
 
 .briefing-title {
   font-weight: 600;
   color: var(--text);
+}
+
+.briefing-collapsed-summary {
+  font-size: 0.75rem;
+}
+
+.briefing-panel[open] .briefing-collapsed-summary {
+  display: none;
+}
+
+.briefing-head-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.briefing-chevron {
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+
+.briefing-panel[open] .briefing-chevron {
+  transform: rotate(180deg);
+}
+
+.briefing-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
 }
 
 .audience-bar {
