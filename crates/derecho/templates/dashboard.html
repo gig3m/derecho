@@ -48,19 +48,19 @@
         <a href="{{ self.url_hours(2160) }}" class="{% if hours == 2160 %}active{% endif %}">90d</a>
       </nav>
       <div class="kebab-wrap">
-        <button class="kebab-trigger" type="button" aria-label="More actions" aria-controls="topbar-actions-panel" aria-expanded="false" title="More actions">
+        <button class="kebab-trigger" type="button" aria-label="More actions" aria-haspopup="menu" aria-controls="topbar-actions-panel" aria-expanded="false" title="More actions">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <circle cx="12" cy="5" r="1.75"></circle>
             <circle cx="12" cy="12" r="1.75"></circle>
             <circle cx="12" cy="19" r="1.75"></circle>
           </svg>
         </button>
-        <div id="topbar-actions-panel" class="kebab-flyout" hidden>
-          <a href="/settings?site={{ site_id }}#site-{{ site_id }}" class="kebab-item">Settings</a>
-          <button id="theme-toggle" class="kebab-item" type="button">Toggle theme</button>
+        <div id="topbar-actions-panel" class="kebab-flyout" role="menu" hidden>
+          <a href="/settings?site={{ site_id }}#site-{{ site_id }}" class="kebab-item" role="menuitem">Settings</a>
+          <button id="theme-toggle" class="kebab-item" type="button" role="menuitem">Toggle theme</button>
           {% if has_auth %}
-          <div class="kebab-divider"></div>
-          <a href="/logout" class="kebab-item kebab-danger">Sign out</a>
+          <div class="kebab-divider" role="separator"></div>
+          <a href="/logout" class="kebab-item kebab-danger" role="menuitem">Sign out</a>
           {% endif %}
         </div>
       </div>
@@ -68,6 +68,7 @@
   </header>
 
   <main id="main-content" class="wrap">
+    <h1 class="sr-only">{{ site_id }} analytics</h1>
     {% if !active_filters.is_empty() %}
     <div class="filter-bar" role="status">
       <span class="muted">Filtered by:</span>
@@ -78,10 +79,10 @@
     </div>
     {% endif %}
 
-    {% if is_log_only %}
+    {% if is_log_only && !is_zero_data %}
     <div class="mode-banner" role="note">
       <span class="cap-badge cap-server">Logs only</span>
-      <span>Showing log requests — no browser script (<code class="mono">d.js</code>) beacons received in this window. Add <code class="mono">d.js</code> for verified Pageviews, Visitors, and Sessions.</span>
+      <span>Showing requests — no browser script (<code class="mono">d.js</code>) beacons received in this window. Add <code class="mono">d.js</code> for verified Pageviews, Visitors, and Sessions.</span>
     </div>
     {% endif %}
 
@@ -90,7 +91,7 @@
     <section class="briefing-panel" aria-label="Audience and notable changes">
       <div class="briefing-head">
         <span class="briefing-title">Who read the site</span>
-        <span class="muted mono">{% if report.audience.junk > 0 %}{{ report.audience.junk }} junk filtered{% else %}{{ readers_total }} reads{% endif %}</span>
+        <span class="muted mono">{% if report.audience.junk > 0 %}{{ self.num(report.audience.junk) }} junk filtered{% else %}{{ self.num(readers_total) }} reads{% endif %}</span>
       </div>
       <div class="audience-bar" role="img" aria-label="People {{ report.audience.people }}, Assistants {{ report.audience.assistants }}, Crawlers {{ report.audience.crawlers }}">
         {% if report.audience.people > 0 %}<span class="aud-seg aud-people" style="flex-grow: {{ report.audience.people }}"></span>{% endif %}
@@ -135,7 +136,7 @@
           <div class="kpi-sub">Requires d.js</div>
           {% else %}
           <div class="kpi-val">{{ self.num(report.overview.unique_visitors) }}</div>
-          <div class="kpi-sub">{{ self.num(report.sessions.visits) }} visits · {{ report.sessions.bounce_rate_pct }}% bounce · {{ report.sessions.format_duration() }}</div>
+          <div class="kpi-sub">{{ self.num(report.sessions.visits) }} {% if report.sessions.visits == 1 %}visit{% else %}visits{% endif %} · {{ report.sessions.bounce_rate_pct }}% bounce · {{ report.sessions.format_duration() }}</div>
           {% endif %}
         </a>
         <a class="kpi kpi-link" href="/sites/{{ site_id }}/ai-referrals?hours={{ hours }}">
@@ -172,7 +173,7 @@
         {% else %}
         <div class="chart-wrap">
           <canvas id="ts-chart" tabindex="0" role="img" aria-label="Traffic over time chart. Use left and right arrow keys to inspect buckets." data-hours="{{ hours }}" data-mode="{% if is_log_only %}requests{% else %}visits{% endif %}" data-series="{{ timeseries_json }}"></canvas>
-          <div id="chart-tooltip" class="chart-tooltip" role="status" aria-live="polite"></div>
+          <div id="chart-tooltip" class="chart-tooltip" role="tooltip"></div>
         </div>
         {% endif %}
       </div>
@@ -332,7 +333,7 @@
             {% for row in report.top_events %}
             <tr>
               <td class="mono">{{ row.event_name }}</td>
-              <td class="num">{{ row.hits }}</td>
+              <td class="num">{{ self.num(row.hits) }}</td>
             </tr>
             {% endfor %}
           </tbody>
@@ -469,8 +470,8 @@
             <tr>
               <td><strong>{{ g.name }}</strong></td>
               <td class="mono muted">{% if g.kind == "event" %}event: {% endif %}{{ g.target }}</td>
-              <td class="num">{{ g.conversions }}</td>
-              <td class="num">{{ g.unique_visitors }}</td>
+              <td class="num">{{ self.num(g.conversions) }}</td>
+              <td class="num">{{ self.num(g.unique_visitors) }}</td>
               <td class="num {% if g.conversions > 0 %}delta-up{% else %}muted{% endif %}">{{ g.format_rate() }}</td>
             </tr>
             {% endfor %}
@@ -533,7 +534,7 @@
             {% for row in report.campaigns %}
             <tr>
               <td class="mono">{{ row.format_label() }}</td>
-              <td class="num">{{ row.hits }}</td>
+              <td class="num">{{ self.num(row.hits) }}</td>
             </tr>
             {% endfor %}
           </tbody>

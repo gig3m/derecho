@@ -2227,9 +2227,15 @@ pub async fn handle_slice(
                 "Pageviews",
                 kpis,
                 if is_log_only {
-                    "Hourly unverified log requests"
-                } else {
+                    if hours <= 168 {
+                        "Hourly unverified requests"
+                    } else {
+                        "Unverified requests over time"
+                    }
+                } else if hours <= 168 {
                     "Hourly verified pageviews"
+                } else {
+                    "Verified pageviews over time"
                 },
                 if is_log_only {
                     "Unverified log requests"
@@ -2446,9 +2452,15 @@ pub async fn handle_slice(
                 "Visitors",
                 kpis,
                 if is_log_only {
-                    "Hourly log-only visitors"
-                } else {
+                    if hours <= 168 {
+                        "Hourly log-only visitors"
+                    } else {
+                        "Log-only visitors over time"
+                    }
+                } else if hours <= 168 {
                     "Hourly unique visitors"
+                } else {
+                    "Unique visitors over time"
                 },
                 if is_log_only {
                     "Log-only visitors"
@@ -2571,7 +2583,11 @@ pub async fn handle_slice(
             (
                 "AI referrals",
                 kpis,
-                "Hourly AI referrals",
+                if hours <= 168 {
+                    "Hourly AI referrals"
+                } else {
+                    "AI referrals over time"
+                },
                 "AI referrals",
                 "visits",
                 "ai",
@@ -2689,7 +2705,11 @@ pub async fn handle_slice(
             (
                 "AI crawlers",
                 kpis,
-                "Hourly AI crawler hits",
+                if hours <= 168 {
+                    "Hourly AI crawler hits"
+                } else {
+                    "AI crawler hits over time"
+                },
                 "AI crawlers",
                 "visits",
                 "ai",
@@ -2806,7 +2826,11 @@ pub async fn handle_slice(
             (
                 "Requests",
                 kpis,
-                "Hourly server-log requests",
+                if hours <= 168 {
+                    "Hourly requests"
+                } else {
+                    "Requests over time"
+                },
                 "Requests",
                 "requests",
                 "requests",

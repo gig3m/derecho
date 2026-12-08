@@ -48,19 +48,19 @@
         <a href="{{ self.url_hours(2160) }}" class="{% if hours == 2160 %}active{% endif %}">90d</a>
       </nav>
       <div class="kebab-wrap">
-        <button class="kebab-trigger" type="button" aria-label="More actions" aria-controls="topbar-actions-panel" aria-expanded="false" title="More actions">
+        <button class="kebab-trigger" type="button" aria-label="More actions" aria-haspopup="menu" aria-controls="topbar-actions-panel" aria-expanded="false" title="More actions">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <circle cx="12" cy="5" r="1.75"></circle>
             <circle cx="12" cy="12" r="1.75"></circle>
             <circle cx="12" cy="19" r="1.75"></circle>
           </svg>
         </button>
-        <div id="topbar-actions-panel" class="kebab-flyout" hidden>
-          <a href="/settings" class="kebab-item">Settings</a>
-          <button id="theme-toggle" class="kebab-item" type="button">Toggle theme</button>
+        <div id="topbar-actions-panel" class="kebab-flyout" role="menu" hidden>
+          <a href="/settings" class="kebab-item" role="menuitem">Settings</a>
+          <button id="theme-toggle" class="kebab-item" type="button" role="menuitem">Toggle theme</button>
           {% if has_auth %}
-          <div class="kebab-divider"></div>
-          <a href="/logout" class="kebab-item kebab-danger">Sign out</a>
+          <div class="kebab-divider" role="separator"></div>
+          <a href="/logout" class="kebab-item kebab-danger" role="menuitem">Sign out</a>
           {% endif %}
         </div>
       </div>
@@ -68,6 +68,7 @@
   </header>
 
   <main id="main-content" class="wrap">
+    <h1 class="sr-only">All sites overview</h1>
     <section class="stage stage-compact" aria-label="Fleet summary">
       <div class="kpi-strip kpi-strip-flush">
         <div class="kpi">
@@ -141,7 +142,7 @@
             <div class="site-card-metrics">
               <div class="sc-metric">
                 {% if card.has_browser_data %}
-                <div class="sc-val human">{{ card.pageviews }}</div>
+                <div class="sc-val human">{{ self.num(card.pageviews) }}</div>
                 <div class="sc-label">Views {% if let Some(d) = card.pv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
                 {% else %}
                 <div class="sc-val muted">&mdash;</div>
@@ -150,18 +151,18 @@
               </div>
               <div class="sc-metric">
                 {% if card.has_browser_data %}
-                <div class="sc-val">{{ card.unique_visitors }}</div>
+                <div class="sc-val">{{ self.num(card.unique_visitors) }}</div>
                 {% else %}
                 <div class="sc-val muted">&mdash;</div>
                 {% endif %}
                 <div class="sc-label">Visitors</div>
               </div>
-              <div class="sc-metric" title="{{ card.ai_referrals }} AI referrals, {{ card.ai_crawlers }} AI crawler hits">
-                <div class="sc-val ai">{{ card.ai_total }}</div>
+              <div class="sc-metric" title="{{ self.num(card.ai_referrals) }} AI referrals, {{ self.num(card.ai_crawlers) }} AI crawler hits">
+                <div class="sc-val ai">{{ self.num(card.ai_total) }}</div>
                 <div class="sc-label">AI</div>
               </div>
-              <div class="sc-metric" title="{{ card.unverified_requests }} unverified, {{ card.automated_requests }} automated">
-                <div class="sc-val muted">{{ card.server_requests }}</div>
+              <div class="sc-metric" title="{{ self.num(card.unverified_requests) }} unverified, {{ self.num(card.automated_requests) }} automated">
+                <div class="sc-val muted">{{ self.num(card.server_requests) }}</div>
                 <div class="sc-label">Requests {% if !card.has_browser_data %}{% if let Some(d) = card.req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}{% endif %}</div>
               </div>
             </div>

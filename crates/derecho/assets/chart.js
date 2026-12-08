@@ -30,6 +30,7 @@
     const trigger = wrap.querySelector(".kebab-trigger");
     const flyout = wrap.querySelector(".kebab-flyout");
     if (!trigger || !flyout) return;
+    const items = () => Array.from(flyout.querySelectorAll(".kebab-item"));
     const setOpen = (open) => {
       trigger.setAttribute("aria-expanded", open ? "true" : "false");
       flyout.hidden = !open;
@@ -37,6 +38,33 @@
     trigger.addEventListener("click", (e) => {
       e.stopPropagation();
       setOpen(flyout.hidden);
+    });
+    trigger.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+        if (flyout.hidden && e.key === "ArrowDown") {
+          e.preventDefault();
+          setOpen(true);
+          items()[0]?.focus();
+        }
+      }
+    });
+    flyout.addEventListener("keydown", (e) => {
+      const list = items();
+      if (!list.length) return;
+      const idx = list.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        list[(idx + 1) % list.length].focus();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        list[(idx - 1 + list.length) % list.length].focus();
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        list[0].focus();
+      } else if (e.key === "End") {
+        e.preventDefault();
+        list[list.length - 1].focus();
+      }
     });
     flyout.addEventListener("click", (e) => {
       if (e.target.closest(".kebab-item")) setOpen(false);
@@ -698,15 +726,18 @@
       renderChart(-1);
     };
 
-    canvas.addEventListener("mousemove", (e) => {
+    const handlePointer = (clientX) => {
       const rect = canvas.getBoundingClientRect();
-      const relX = e.clientX - rect.left;
+      const relX = clientX - rect.left;
       const ratio =
         data.length === 1
           ? 0
           : Math.max(0, Math.min(1, (relX - geometry.pad.left) / Math.max(1, geometry.cw)));
       showTooltipAt(Math.round(ratio * (data.length - 1)));
-    });
+    };
+
+    canvas.addEventListener("mousemove", (e) => handlePointer(e.clientX));
+    canvas.addEventListener("pointerdown", (e) => handlePointer(e.clientX));
 
     canvas.addEventListener("mouseleave", hideTooltip);
 
