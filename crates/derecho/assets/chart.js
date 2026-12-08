@@ -576,9 +576,9 @@
       const roughStep = rawMaxVal / 3;
       const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
       const norm = roughStep / mag;
-      const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
-      const step = niceNorm * mag;
-      return Math.round(Math.ceil(rawMaxVal / step) * step);
+      const niceSteps = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+      const niceNorm = niceSteps.find((s) => s >= norm) || 10;
+      return Math.round(niceNorm * mag * 3);
     })();
 
     ctx.font = "12px Inter, system-ui, sans-serif";
@@ -693,7 +693,15 @@
 
   if (tooltip) {
     let activeIdx = -1;
-    const showTooltipAt = (idx) => {
+    let srStatus = document.getElementById("chart-sr-status");
+    if (!srStatus) {
+      srStatus = document.createElement("div");
+      srStatus.id = "chart-sr-status";
+      srStatus.className = "sr-only";
+      srStatus.setAttribute("aria-live", "polite");
+      tooltip.insertAdjacentElement("afterend", srStatus);
+    }
+    const showTooltipAt = (idx, announce) => {
       activeIdx = Math.max(0, Math.min(data.length - 1, idx));
       const pt = data[activeIdx];
       renderChart(activeIdx);
@@ -705,12 +713,18 @@
         tooltip.innerHTML =
           `<div class="tt-time">${fmtTooltip(pt.hour_ts)}</div>` +
           `<div class="tt-row"><span>${primaryLabel}</span><strong>${(pt.pageviews || 0).toLocaleString()}</strong></div>`;
+        if (announce) {
+          srStatus.textContent = `${fmtTooltip(pt.hour_ts)}: ${primaryLabel} ${(pt.pageviews || 0).toLocaleString()}`;
+        }
       } else {
         tooltip.innerHTML =
           `<div class="tt-time">${fmtTooltip(pt.hour_ts)}</div>` +
           `<div class="tt-row"><span>${primaryLabel}</span><strong>${(pt.pageviews || 0).toLocaleString()}</strong></div>` +
           `<div class="tt-row"><span>AI crawlers</span><strong>${(pt.ai_crawler_hits || 0).toLocaleString()}</strong></div>` +
           `<div class="tt-row"><span>Automated requests</span><strong>${(pt.bot_hits || 0).toLocaleString()}</strong></div>`;
+        if (announce) {
+          srStatus.textContent = `${fmtTooltip(pt.hour_ts)}: ${primaryLabel} ${(pt.pageviews || 0).toLocaleString()}, AI crawlers ${(pt.ai_crawler_hits || 0).toLocaleString()}`;
+        }
       }
       tooltip.classList.add("visible");
 
@@ -733,7 +747,7 @@
         data.length === 1
           ? 0
           : Math.max(0, Math.min(1, (relX - geometry.pad.left) / Math.max(1, geometry.cw)));
-      showTooltipAt(Math.round(ratio * (data.length - 1)));
+      showTooltipAt(Math.round(ratio * (data.length - 1)), false);
     };
 
     canvas.addEventListener("mousemove", (e) => handlePointer(e.clientX));
@@ -742,7 +756,7 @@
     canvas.addEventListener("mouseleave", hideTooltip);
 
     canvas.addEventListener("focus", () => {
-      if (activeIdx < 0) showTooltipAt(data.length - 1);
+      if (activeIdx < 0) showTooltipAt(data.length - 1, true);
     });
 
     canvas.addEventListener("blur", hideTooltip);
@@ -750,16 +764,16 @@
     canvas.addEventListener("keydown", (e) => {
       if (e.key === "ArrowLeft") {
         e.preventDefault();
-        showTooltipAt(activeIdx <= 0 ? 0 : activeIdx - 1);
+        showTooltipAt(activeIdx <= 0 ? 0 : activeIdx - 1, true);
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        showTooltipAt(activeIdx < 0 ? 0 : Math.min(data.length - 1, activeIdx + 1));
+        showTooltipAt(activeIdx < 0 ? 0 : Math.min(data.length - 1, activeIdx + 1), true);
       } else if (e.key === "Home") {
         e.preventDefault();
-        showTooltipAt(0);
+        showTooltipAt(0, true);
       } else if (e.key === "End") {
         e.preventDefault();
-        showTooltipAt(data.length - 1);
+        showTooltipAt(data.length - 1, true);
       } else if (e.key === "Escape") {
         hideTooltip();
       }
