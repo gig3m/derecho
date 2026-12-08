@@ -156,7 +156,7 @@
 
       <div class="chart-section">
         <div class="section-head">
-          <h2>{% if is_log_only %}Hourly log requests{% else %}Hourly traffic{% endif %}</h2>
+          <h2>{% if is_log_only %}{% if hours <= 168 %}Hourly log requests{% else %}Log requests over time{% endif %}{% else %}{% if hours <= 168 %}Hourly traffic{% else %}Traffic over time{% endif %}{% endif %}</h2>
           <div class="legend">
             {% if is_log_only %}
             <span class="legend-item"><span class="swatch req"></span>Unverified requests</span>

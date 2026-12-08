@@ -537,12 +537,20 @@
     const aiColor = getVar("--ai") || "#2563eb";
     const surfaceColor = getVar("--surface") || "#f4f4f6";
 
-    const maxVal = Math.max(
+    const rawMaxVal = Math.max(
       1,
       ...data.map((d) =>
         isSingle ? d.pageviews || 0 : Math.max(d.pageviews || 0, d.ai_crawler_hits || 0)
       )
     );
+    const maxVal = (() => {
+      if (rawMaxVal <= 3) return rawMaxVal;
+      const roughStep = rawMaxVal / 3;
+      const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+      const norm = roughStep / mag;
+      const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+      return Math.round(niceNorm * mag * 3);
+    })();
 
     ctx.font = "12px Inter, system-ui, sans-serif";
     ctx.fillStyle = mutedColor;
@@ -556,7 +564,7 @@
       ctx.lineTo(w - pad.right, y);
       ctx.stroke();
       const val = Math.round(maxVal * (1 - i / 3));
-      ctx.fillText(String(val), 4, y + 4);
+      ctx.fillText(val.toLocaleString(), 4, y + 4);
     }
 
     const drawSeries = (key, stroke, fill) => {

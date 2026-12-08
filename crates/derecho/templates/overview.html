@@ -33,7 +33,6 @@
         </svg>
       </div>
       <a href="{{ self.url_self() }}" class="nav-link active">Overview</a>
-      <a href="/settings" class="nav-link">Settings</a>
       {% if total_live > 0 %}
       <span class="live-pill" title="Active human visitors across all sites in the last 5 minutes">
         <span class="status-dot" aria-hidden="true"></span>{{ total_live }} online
@@ -47,21 +46,23 @@
         <a href="{{ self.url_hours(720) }}" class="{% if hours == 720 %}active{% endif %}">30d</a>
         <a href="{{ self.url_hours(2160) }}" class="{% if hours == 2160 %}active{% endif %}">90d</a>
       </nav>
-      <button id="theme-toggle" class="icon-btn" type="button" title="Toggle color theme" aria-label="Toggle color theme">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-        </svg>
-      </button>
-      {% if has_auth %}
-      <a href="/logout" class="signout-link">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
-          <polyline points="16 17 21 12 16 7"></polyline>
-          <line x1="21" y1="12" x2="9" y2="12"></line>
-        </svg>
-        <span>Sign out</span>
-      </a>
-      {% endif %}
+      <div class="kebab-wrap">
+        <button class="kebab-trigger" type="button" aria-label="More actions" aria-controls="topbar-actions-panel" aria-expanded="false" title="More actions">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <circle cx="12" cy="5" r="1.75"></circle>
+            <circle cx="12" cy="12" r="1.75"></circle>
+            <circle cx="12" cy="19" r="1.75"></circle>
+          </svg>
+        </button>
+        <div id="topbar-actions-panel" class="kebab-flyout" hidden>
+          <a href="/settings" class="kebab-item">Settings</a>
+          <button id="theme-toggle" class="kebab-item" type="button">Toggle theme</button>
+          {% if has_auth %}
+          <div class="kebab-divider"></div>
+          <a href="/logout" class="kebab-item kebab-danger">Sign out</a>
+          {% endif %}
+        </div>
+      </div>
     </div>
   </header>
 

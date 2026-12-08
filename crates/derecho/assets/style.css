@@ -921,7 +921,7 @@ th.num {
   border-radius: 6px;
   border: 1px solid var(--human);
   background: var(--human);
-  color: #ffffff;
+  color: #0f1115;
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   font-weight: 600;
@@ -1580,6 +1580,11 @@ canvas.sparkline {
 .change-headline {
   color: var(--text);
   font-weight: 500;
+}
+
+:focus-visible {
+  outline: 2px solid var(--human);
+  outline-offset: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {
