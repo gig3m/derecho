@@ -12,7 +12,8 @@ use derecho_core::client::extract_client_ip;
 use derecho_core::storage::query::{
     RecentEvent, ReportFilter, SiteReport, query_ai_crawlers_slice, query_ai_referrals_slice,
     query_fleet_overview, query_goals, query_recent_events_page, query_requests_slice,
-    query_site_report_filtered, query_visitors_timeseries, site_has_browser_data,
+    query_site_report_auto, query_site_report_filtered, query_visitors_timeseries,
+    site_has_browser_data,
 };
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -1357,19 +1358,15 @@ pub async fn handle_dashboard(
         let is_log_only = !has_js && !probe_has_djs;
         let mut effective_filter = q_filter;
         effective_filter.verified_only = !is_log_only;
-        let mut report =
-            query_site_report_filtered(&conn, &q_site, from_ts, to_ts, 20, &effective_filter)?;
-        if !site_goals.is_empty() {
-            report.goals = query_goals(
-                &conn,
-                &q_site,
-                &site_goals,
-                report.overview.from_ts,
-                report.overview.to_ts,
-                &effective_filter,
-                report.overview.unique_visitors,
-            )?;
-        }
+        let report = query_site_report_auto(
+            &conn,
+            &q_site,
+            from_ts,
+            to_ts,
+            20,
+            &effective_filter,
+            &site_goals,
+        )?;
         let activity_filter = q_explicit_activity.unwrap_or_else(|| {
             if is_log_only {
                 "requests".to_string()

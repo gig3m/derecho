@@ -139,6 +139,10 @@ body {
 .site-select {
   appearance: none;
   -webkit-appearance: none;
+  max-width: min(220px, 42vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   background: var(--surface-subtle);
   color: var(--text);
   border: 1px solid var(--border);
