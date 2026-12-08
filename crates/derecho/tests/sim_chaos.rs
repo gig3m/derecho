@@ -318,18 +318,33 @@ async fn sim_log_rotation_over_poll_cap_zero_loss() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let agent_task = tokio::spawn(run_agent(Arc::new(cfg), shutdown_rx));
 
-    // Wait for initial poll so agent opens the original inode FD.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
     let now = Utc::now().timestamp();
-    // Write 2,500 lines (> MAX_LINES_PER_POLL = 2000) to old inode, then immediately rotate
-    // and write 300 lines to the new inode.
+    let client = reqwest::Client::new();
+
+    // Write 1 warmup line and wait until the hub sees it, proving deterministically that the
+    // agent has opened and checkpointed the original inode FD before we rotate.
     {
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&log_path)
             .unwrap();
-        for i in 0..2500 {
+        writeln!(
+            f,
+            r#"{{"ts":{now},"host":"example.com","method":"GET","uri":"/old/warmup","status":200,"bytes":100,"ip":"20.171.206.42","ua":"GPTBot/1.0","referer":"-"}}"#
+        )
+        .unwrap();
+        f.flush().unwrap();
+    }
+    let _ = wait_for_events(&client, &base_url, "default", 0, 1, Duration::from_secs(5)).await;
+
+    // Write 2,499 more lines (> MAX_LINES_PER_POLL = 2000) to old inode, then immediately rotate
+    // and write 300 lines to the new inode (total = 2,800).
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        for i in 1..2500 {
             writeln!(
                 f,
                 r#"{{"ts":{now},"host":"example.com","method":"GET","uri":"/old/{i}","status":200,"bytes":100,"ip":"20.171.206.42","ua":"GPTBot/1.0","referer":"-"}}"#
@@ -351,7 +366,6 @@ async fn sim_log_rotation_over_poll_cap_zero_loss() {
         f.flush().unwrap();
     }
 
-    let client = reqwest::Client::new();
     let report = wait_for_events(
         &client,
         &base_url,
