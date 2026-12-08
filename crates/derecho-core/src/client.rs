@@ -1,11 +1,13 @@
+use crate::agents::catalog_version;
 use crate::botip::verify_ai_crawler_ip;
 use crate::classify::{
-    classify_request, extract_referrer_host, normalize_path_and_utm, parse_client,
+    classify_request, extract_referrer_host, extract_ua_products, normalize_path_and_utm,
+    parse_client,
 };
 use crate::config::Config;
 use crate::geo::GeoIpResolver;
 use crate::hash::compute_visitor_hash;
-use crate::wire::{EventSource, IngestEvent, TrafficKind};
+use crate::wire::{AddressCheck, ClassificationBasis, EventSource, IngestEvent, TrafficKind};
 use ipnet::IpNet;
 use std::net::IpAddr;
 
@@ -145,13 +147,15 @@ pub fn enrich_hit(
 
     let geo_info = geo.map(|g| g.lookup(hit.ip)).unwrap_or_default();
 
-    // Datacenter/cloud ASN traffic masquerading as a consumer browser is classified as automated.
+    // Datacenter/cloud ASN traffic masquerading as a consumer browser is classified as automated
+    // (rung 6 — only reached after catalog rungs 1-5).
     if class.traffic_kind == TrafficKind::Human
         && let Some(provider) = geo_info.datacenter_provider
     {
         class.traffic_kind = TrafficKind::Bot;
         class.bot_name = Some(format!("Datacenter:{provider}"));
         class.ai_referral = None;
+        class.basis = ClassificationBasis::Network;
     }
 
     let visitor_hash = compute_visitor_hash(salt, &hit.site_id, hit.ip, hit.user_agent);
@@ -160,13 +164,41 @@ pub fn enrich_hit(
     } else {
         Default::default()
     };
+
+    // Rungs 2-4: address check for declared AI agents.
+    let mut address_check: Option<AddressCheck> = None;
     let bot_verified = if class.traffic_kind == TrafficKind::AiCrawler {
-        class
+        let verified = class
             .bot_name
             .as_deref()
-            .and_then(|b| verify_ai_crawler_ip(b, hit.ip))
+            .and_then(|b| verify_ai_crawler_ip(b, hit.ip));
+        match verified {
+            Some(true) => {
+                address_check = Some(AddressCheck::InRange);
+                class.basis = ClassificationBasis::AddressVerified;
+            }
+            Some(false) => {
+                // Rung 3: outside a strict published range -> impersonated (Junk).
+                address_check = Some(AddressCheck::OutOfRange);
+                class.basis = ClassificationBasis::Impersonated;
+                class.traffic_kind = TrafficKind::Bot;
+                if let Some(name) = class.bot_name.take() {
+                    class.bot_name = Some(format!("Impersonating {name}"));
+                }
+            }
+            None => {
+                address_check = Some(AddressCheck::NoRange);
+                class.basis = ClassificationBasis::Declared;
+            }
+        }
+        verified
     } else {
         None
+    };
+
+    let ua_products = {
+        let p = extract_ua_products(hit.user_agent);
+        if p.is_empty() { None } else { Some(p) }
     };
 
     Some(IngestEvent {
@@ -194,6 +226,13 @@ pub fn enrich_hit(
         viewport: hit.viewport.filter(|v| !v.is_empty()),
         source: hit.source,
         event_name: normalized_event,
+        agent_id: class.agent_id,
+        basis: Some(class.basis),
+        signer: None,
+        signature: None,
+        ua_products,
+        address_check,
+        catalog_version: Some(catalog_version()),
     })
 }
 

@@ -332,7 +332,7 @@ async fn sim_log_rotation_over_poll_cap_zero_loss() {
         for i in 0..2500 {
             writeln!(
                 f,
-                r#"{{"ts":{now},"host":"example.com","method":"GET","uri":"/old/{i}","status":200,"bytes":100,"ip":"198.51.100.1","ua":"GPTBot/1.0","referer":"-"}}"#
+                r#"{{"ts":{now},"host":"example.com","method":"GET","uri":"/old/{i}","status":200,"bytes":100,"ip":"20.171.206.42","ua":"GPTBot/1.0","referer":"-"}}"#
             )
             .unwrap();
         }
@@ -344,7 +344,7 @@ async fn sim_log_rotation_over_poll_cap_zero_loss() {
         for i in 0..300 {
             writeln!(
                 f,
-                r#"{{"ts":{now},"host":"example.com","method":"GET","uri":"/new/{i}","status":200,"bytes":100,"ip":"198.51.100.2","ua":"GPTBot/1.0","referer":"-"}}"#
+                r#"{{"ts":{now},"host":"example.com","method":"GET","uri":"/new/{i}","status":200,"bytes":100,"ip":"20.171.206.43","ua":"GPTBot/1.0","referer":"-"}}"#
             )
             .unwrap();
         }
@@ -419,7 +419,7 @@ async fn sim_hub_outage_spool_recovery() {
         for i in 0..50 {
             writeln!(
                 f,
-                r#"{{"ts":{now},"host":"example.com","method":"GET","uri":"/before/{i}","status":200,"bytes":100,"ip":"203.0.113.1","ua":"PerplexityBot/1.0","referer":"-"}}"#
+                r#"{{"ts":{now},"host":"example.com","method":"GET","uri":"/before/{i}","status":200,"bytes":100,"ip":"107.20.236.150","ua":"PerplexityBot/1.0","referer":"-"}}"#
             )
             .unwrap();
         }
@@ -444,7 +444,7 @@ async fn sim_hub_outage_spool_recovery() {
         for i in 0..150 {
             writeln!(
                 f,
-                r#"{{"ts":{now},"host":"example.com","method":"GET","uri":"/during/{i}","status":200,"bytes":100,"ip":"203.0.113.2","ua":"PerplexityBot/1.0","referer":"-"}}"#
+                r#"{{"ts":{now},"host":"example.com","method":"GET","uri":"/during/{i}","status":200,"bytes":100,"ip":"107.20.236.150","ua":"PerplexityBot/1.0","referer":"-"}}"#
             )
             .unwrap();
         }

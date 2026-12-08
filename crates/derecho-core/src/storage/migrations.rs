@@ -261,6 +261,27 @@ CREATE TABLE IF NOT EXISTS site_funnels (
 );
 "#;
 
+const V12_SCHEMA: &str = r#"
+ALTER TABLE raw_events ADD COLUMN agent_id TEXT;
+ALTER TABLE raw_events ADD COLUMN basis TEXT;
+ALTER TABLE raw_events ADD COLUMN signer TEXT;
+ALTER TABLE raw_events ADD COLUMN signature TEXT;
+ALTER TABLE raw_events ADD COLUMN ua_products TEXT;
+ALTER TABLE raw_events ADD COLUMN asn INTEGER;
+ALTER TABLE raw_events ADD COLUMN address_check TEXT;
+ALTER TABLE raw_events ADD COLUMN catalog_version TEXT;
+
+ALTER TABLE stats_ai_crawlers_hourly ADD COLUMN signed_hits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stats_ai_crawlers_hourly ADD COLUMN address_verified_hits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stats_ai_crawlers_hourly ADD COLUMN declared_hits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stats_ai_crawlers_hourly ADD COLUMN impersonated_hits INTEGER NOT NULL DEFAULT 0;
+
+UPDATE stats_ai_crawlers_hourly
+SET address_verified_hits = verified_hits,
+    impersonated_hits = spoofed_hits,
+    declared_hits = MAX(0, hits - verified_hits - spoofed_hits);
+"#;
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (2, V2_SCHEMA),
     (3, V3_SCHEMA),
@@ -272,6 +293,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (9, V9_SCHEMA),
     (10, V10_SCHEMA),
     (11, V11_SCHEMA),
+    (12, V12_SCHEMA),
 ];
 
 pub fn apply_migrations(conn: &Connection) -> rusqlite::Result<()> {

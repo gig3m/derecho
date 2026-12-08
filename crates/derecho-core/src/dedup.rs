@@ -1,4 +1,4 @@
-use crate::wire::{EventSource, IngestEvent, TrafficKind};
+use crate::wire::{ClassificationBasis, EventSource, IngestEvent, TrafficKind};
 use std::collections::{HashMap, VecDeque};
 
 const DEFAULT_MAX_PENDING: usize = 50_000;
@@ -160,6 +160,13 @@ fn merge_events(a: IngestEvent, b: IngestEvent) -> IngestEvent {
         viewport: js.viewport.or(srv.viewport),
         source: EventSource::Hybrid,
         event_name: None,
+        agent_id: srv.agent_id.or(js.agent_id),
+        basis: srv.basis.or(js.basis).or(Some(ClassificationBasis::None)),
+        signer: srv.signer.or(js.signer),
+        signature: srv.signature.or(js.signature),
+        ua_products: srv.ua_products.or(js.ua_products),
+        address_check: srv.address_check.or(js.address_check),
+        catalog_version: srv.catalog_version.or(js.catalog_version),
     }
 }
 
@@ -280,6 +287,7 @@ impl BurstScannerDetector {
             ev.traffic_kind = TrafficKind::Bot;
             ev.bot_name = Some("BurstScanner".to_string());
             ev.ai_referral = None;
+            ev.basis = Some(ClassificationBasis::Pattern);
         }
     }
 }
@@ -322,6 +330,7 @@ mod tests {
             },
             source,
             event_name: None,
+            ..Default::default()
         }
     }
 

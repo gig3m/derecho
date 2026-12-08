@@ -9,6 +9,7 @@ import {
   KNOWN_BOTS,
   AI_REFERRAL_DOMAINS,
   computeVisitorHash,
+  extractUaProducts,
 } from "../src/core.js";
 import { createCloudflareWorkerHandler } from "../src/cloudflare-worker.js";
 import { createCloudflarePagesMiddleware } from "../src/cloudflare-pages.js";
@@ -78,6 +79,20 @@ assert.equal(
 assert.equal(
   await computeVisitorHash(saltBytes, "mysite", "::ffff:198.51.100.7", "Mozilla/5.0 AppleWebKit/537.36 Chrome/131.0"),
   expectedHash
+);
+
+// 2b. extractUaProducts parity (no versions, comments, URLs, or identifiers)
+assert.deepEqual(
+  extractUaProducts(
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 ExampleAgent/1.0 (u:0123456789abcdef)"
+  ),
+  ["Mozilla", "AppleWebKit", "Chrome", "Safari", "ExampleAgent"]
+);
+assert.deepEqual(
+  extractUaProducts(
+    "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.4; +https://openai.com/gptbot)"
+  ),
+  ["Mozilla", "AppleWebKit", "GPTBot"]
 );
 
 // 3. Test all 4 adapters (Cloudflare Worker, Cloudflare Pages, Vercel, Netlify)

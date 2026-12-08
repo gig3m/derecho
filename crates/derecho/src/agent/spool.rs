@@ -183,6 +183,7 @@ mod tests {
             viewport: None,
             source: EventSource::Server,
             event_name: None,
+            ..Default::default()
         };
         spool.push_events(&[ev.clone(), ev]).unwrap();
         assert_eq!(spool.depth().unwrap(), 2);

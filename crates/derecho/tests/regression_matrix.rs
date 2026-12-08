@@ -697,6 +697,7 @@ async fn regression_7_remote_agent_syncs_db_sites_and_burst_scanner() {
             viewport: None,
             source,
             event_name: None,
+            ..Default::default()
         }
     };
     // Unverified scraper burst (25 hits in 2s)
@@ -813,6 +814,7 @@ async fn regression_8_exact_hour_uniques_salt_persistence_and_origin_guard() {
         viewport: None,
         source: derecho_core::wire::EventSource::Server,
         event_name: None,
+        ..Default::default()
     };
     assert!(
         store
@@ -951,6 +953,7 @@ async fn regression_9_overview_hybrid_badge_and_kpi_slice_pages() {
             viewport: None,
             source,
             event_name: None,
+            ..Default::default()
         }
     };
 

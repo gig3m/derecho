@@ -174,9 +174,20 @@ impl AgentCatalog {
 #[derive(Debug, Clone)]
 struct UaMatcher {
     needle: String,
+    id: String,
     name: String,
     kind: TrafficKind,
     role: AgentRole,
+    address_policy: AddressPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentMatch {
+    pub id: String,
+    pub name: String,
+    pub kind: TrafficKind,
+    pub role: AgentRole,
+    pub address_policy: AddressPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -267,9 +278,11 @@ impl CompiledCatalog {
             for tok in &entry.ua_tokens {
                 target_matchers.push(UaMatcher {
                     needle: tok.to_ascii_lowercase(),
+                    id: entry.id.clone(),
                     name: entry.name.clone(),
                     kind,
                     role: entry.role,
+                    address_policy: entry.address_policy,
                 });
             }
 
@@ -470,15 +483,79 @@ pub fn catalog_stats() -> (String, usize, Option<i64>) {
 /// Match a lowercased User-Agent string against the active catalog.
 /// AI agents are checked before generic bots so more-specific AI tokens always win.
 pub fn classify_ua(ua_lower: &str) -> Option<(TrafficKind, String, AgentRole)> {
+    classify_ua_match(ua_lower).map(|m| (m.kind, m.name, m.role))
+}
+
+/// Match a lowercased User-Agent string against the active catalog, returning full metadata.
+pub fn classify_ua_match(ua_lower: &str) -> Option<AgentMatch> {
     let guard = ACTIVE_CATALOG.read().ok()?;
     for m in &guard.compiled.ai_matchers {
         if ua_lower.contains(&m.needle) {
-            return Some((m.kind, m.name.clone(), m.role));
+            return Some(AgentMatch {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                kind: m.kind,
+                role: m.role,
+                address_policy: m.address_policy,
+            });
         }
     }
     for m in &guard.compiled.bot_matchers {
         if ua_lower.contains(&m.needle) {
-            return Some((m.kind, m.name.clone(), m.role));
+            return Some(AgentMatch {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                kind: m.kind,
+                role: m.role,
+                address_policy: m.address_policy,
+            });
+        }
+    }
+    None
+}
+
+/// Match extracted `ua_products` tokens (names only) against the active catalog.
+/// Used by hub authority at ingest and by reclassification.
+pub fn classify_ua_products(products: &[String]) -> Option<AgentMatch> {
+    if products.is_empty() {
+        return None;
+    }
+    let lowered: Vec<String> = products.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let guard = ACTIVE_CATALOG.read().ok()?;
+    for m in &guard.compiled.ai_matchers {
+        let exact_only = m.needle.ends_with('/');
+        let needle = m.needle.trim_end_matches('/');
+        let matched = if exact_only {
+            lowered.iter().any(|p| p == needle)
+        } else {
+            lowered.iter().any(|p| p == needle || p.contains(needle))
+        };
+        if matched {
+            return Some(AgentMatch {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                kind: m.kind,
+                role: m.role,
+                address_policy: m.address_policy,
+            });
+        }
+    }
+    for m in &guard.compiled.bot_matchers {
+        let exact_only = m.needle.ends_with('/');
+        let needle = m.needle.trim_end_matches('/');
+        let matched = if exact_only {
+            lowered.iter().any(|p| p == needle)
+        } else {
+            lowered.iter().any(|p| p == needle || p.contains(needle))
+        };
+        if matched {
+            return Some(AgentMatch {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                kind: m.kind,
+                role: m.role,
+                address_policy: m.address_policy,
+            });
         }
     }
     None

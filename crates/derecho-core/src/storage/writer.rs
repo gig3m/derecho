@@ -1,7 +1,8 @@
+use crate::classify::apply_hub_authority;
 use crate::dedup::{BurstScannerDetector, SlidingDeduplicator};
 use crate::hash::utc_day;
 use crate::storage::migrations::apply_migrations;
-use crate::wire::{EventSource, IngestEvent, TrafficKind};
+use crate::wire::{ClassificationBasis, EventSource, IngestEvent, TrafficKind};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::PathBuf;
@@ -146,7 +147,8 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
         match rx.recv_timeout(timeout) {
             Ok(WriterMsg::Events(events)) => {
                 let now_ts = Utc::now().timestamp();
-                for ev in events {
+                for mut ev in events {
+                    apply_hub_authority(&mut ev);
                     burst.record_verified(&ev);
                     if let Some(mut ready) = dedup.push(ev, now_ts) {
                         burst.observe_and_classify(&mut ready);
@@ -394,8 +396,12 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                 site_id, ts, visitor_hash, path, status, bytes,
                 referrer_host, traffic_kind, bot_name, ai_referral,
                 country, region, city, browser, os, device,
-                utm_source, utm_medium, utm_campaign, viewport, source, event_name
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                utm_source, utm_medium, utm_campaign, viewport, source, event_name,
+                agent_id, basis, signer, signature, ua_products, asn, address_check, catalog_version
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30
+             )",
         )?;
 
         let mut visitor_stmt = tx.prepare_cached(
@@ -425,13 +431,19 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
 
         let mut ai_crawler_stmt = tx.prepare_cached(
             "INSERT INTO stats_ai_crawlers_hourly (
-                site_id, hour_ts, bot_name, status_class, hits, bytes, verified_hits, spoofed_hits
-             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+                site_id, hour_ts, bot_name, status_class, hits, bytes,
+                verified_hits, spoofed_hits,
+                signed_hits, address_verified_hits, declared_hits, impersonated_hits
+             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(site_id, hour_ts, bot_name, status_class) DO UPDATE SET
                  hits = stats_ai_crawlers_hourly.hits + 1,
                  bytes = stats_ai_crawlers_hourly.bytes + excluded.bytes,
                  verified_hits = stats_ai_crawlers_hourly.verified_hits + excluded.verified_hits,
-                 spoofed_hits = stats_ai_crawlers_hourly.spoofed_hits + excluded.spoofed_hits",
+                 spoofed_hits = stats_ai_crawlers_hourly.spoofed_hits + excluded.spoofed_hits,
+                 signed_hits = stats_ai_crawlers_hourly.signed_hits + excluded.signed_hits,
+                 address_verified_hits = stats_ai_crawlers_hourly.address_verified_hits + excluded.address_verified_hits,
+                 declared_hits = stats_ai_crawlers_hourly.declared_hits + excluded.declared_hits,
+                 impersonated_hits = stats_ai_crawlers_hourly.impersonated_hits + excluded.impersonated_hits",
         )?;
 
         let mut custom_event_stmt = tx.prepare_cached(
@@ -512,6 +524,13 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
             let hour_ts = ev.ts - ev.ts.rem_euclid(3600);
             let day = utc_day(ev.ts);
 
+            let ua_products_str = ev
+                .ua_products
+                .as_ref()
+                .filter(|v| !v.is_empty())
+                .map(|v| v.join(" "));
+            let asn_i64 = ev.asn.map(i64::from);
+
             raw_stmt.execute(params![
                 ev.site_id,
                 ev.ts,
@@ -535,6 +554,14 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                 ev.viewport,
                 ev.source.as_str(),
                 ev.event_name,
+                ev.agent_id,
+                ev.basis.map(ClassificationBasis::as_str),
+                ev.signer,
+                ev.signature.map(|s| s.as_str()),
+                ua_products_str,
+                asn_i64,
+                ev.address_check.map(|a| a.as_str()),
+                ev.catalog_version,
             ])?;
 
             match ev.traffic_kind {
@@ -656,8 +683,24 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                 }
                 TrafficKind::AiCrawler => {
                     let status_class = ((ev.status / 100) * 100) as i64;
-                    let verified = (ev.bot_verified == Some(true)) as i64;
-                    let spoofed = (ev.bot_verified == Some(false)) as i64;
+                    let raw_basis = ev.basis.unwrap_or(match ev.bot_verified {
+                        Some(true) => ClassificationBasis::AddressVerified,
+                        Some(false) => ClassificationBasis::Impersonated,
+                        None => ClassificationBasis::Declared,
+                    });
+                    let basis = match raw_basis {
+                        ClassificationBasis::Signed
+                        | ClassificationBasis::AddressVerified
+                        | ClassificationBasis::Declared
+                        | ClassificationBasis::Impersonated => raw_basis,
+                        _ => ClassificationBasis::Declared,
+                    };
+                    let signed = (basis == ClassificationBasis::Signed) as i64;
+                    let addr_ver = (basis == ClassificationBasis::AddressVerified) as i64;
+                    let declared = (basis == ClassificationBasis::Declared) as i64;
+                    let impersonated = (basis == ClassificationBasis::Impersonated) as i64;
+                    let verified = (signed > 0 || addr_ver > 0) as i64;
+                    let spoofed = impersonated;
                     ai_crawler_stmt.execute(params![
                         ev.site_id,
                         hour_ts,
@@ -666,6 +709,30 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                         ev.bytes as i64,
                         verified,
                         spoofed,
+                        signed,
+                        addr_ver,
+                        declared,
+                        impersonated,
+                    ])?;
+                }
+                TrafficKind::Bot if ev.basis == Some(ClassificationBasis::Impersonated) => {
+                    // Impersonated AI agents count in Junk (via impersonated_hits) and remain
+                    // visible in the AI agents table with basis = Impersonated, never double-counted.
+                    let status_class = ((ev.status / 100) * 100) as i64;
+                    let raw_name = ev.bot_name.as_deref().unwrap_or("UnknownAI");
+                    let canonical = raw_name.strip_prefix("Impersonating ").unwrap_or(raw_name);
+                    ai_crawler_stmt.execute(params![
+                        ev.site_id,
+                        hour_ts,
+                        canonical,
+                        status_class,
+                        ev.bytes as i64,
+                        0i64,
+                        1i64,
+                        0i64,
+                        0i64,
+                        0i64,
+                        1i64,
                     ])?;
                 }
                 TrafficKind::Bot => {

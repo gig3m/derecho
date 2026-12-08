@@ -38,6 +38,121 @@ impl TrafficKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassificationBasis {
+    Signed,
+    AddressVerified,
+    Declared,
+    Impersonated,
+    UnverifiedSignature,
+    Network,
+    Pattern,
+    #[default]
+    None,
+}
+
+impl ClassificationBasis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Signed => "signed",
+            Self::AddressVerified => "address_verified",
+            Self::Declared => "declared",
+            Self::Impersonated => "impersonated",
+            Self::UnverifiedSignature => "unverified_signature",
+            Self::Network => "network",
+            Self::Pattern => "pattern",
+            Self::None => "none",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "signed" => Some(Self::Signed),
+            "address_verified" => Some(Self::AddressVerified),
+            "declared" => Some(Self::Declared),
+            "impersonated" => Some(Self::Impersonated),
+            "unverified_signature" => Some(Self::UnverifiedSignature),
+            "network" => Some(Self::Network),
+            "pattern" => Some(Self::Pattern),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Signed => "Signed",
+            Self::AddressVerified => "Address verified",
+            Self::Declared => "Declared",
+            Self::Impersonated => "Impersonated",
+            Self::UnverifiedSignature => "Unverified signature",
+            Self::Network => "Network",
+            Self::Pattern => "Pattern",
+            Self::None => "None",
+        }
+    }
+
+    /// True when this basis counts toward Assistants or Crawlers (never Junk).
+    pub fn counts_as_ai_audience(self) -> bool {
+        matches!(self, Self::Signed | Self::AddressVerified | Self::Declared)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureStatus {
+    Verified,
+    Invalid,
+    Unverified,
+}
+
+impl SignatureStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Invalid => "invalid",
+            Self::Unverified => "unverified",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "verified" => Some(Self::Verified),
+            "invalid" => Some(Self::Invalid),
+            "unverified" => Some(Self::Unverified),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressCheck {
+    InRange,
+    OutOfRange,
+    NoRange,
+}
+
+impl AddressCheck {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InRange => "in_range",
+            Self::OutOfRange => "out_of_range",
+            Self::NoRange => "no_range",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "in_range" => Some(Self::InRange),
+            "out_of_range" => Some(Self::OutOfRange),
+            "no_range" => Some(Self::NoRange),
+            _ => None,
+        }
+    }
+}
+
 mod hex16 {
     use super::*;
 
@@ -106,6 +221,58 @@ pub struct IngestEvent {
     pub source: EventSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<ClassificationBasis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<SignatureStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ua_products: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_check: Option<AddressCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_version: Option<String>,
+}
+
+impl Default for IngestEvent {
+    fn default() -> Self {
+        Self {
+            site_id: String::new(),
+            ts: 0,
+            visitor_hash: [0; 16],
+            path: "/".to_string(),
+            status: 200,
+            bytes: 0,
+            referrer_host: None,
+            traffic_kind: TrafficKind::Human,
+            bot_name: None,
+            bot_verified: None,
+            ai_referral: None,
+            country: None,
+            region: None,
+            city: None,
+            browser: None,
+            os: None,
+            device: None,
+            utm_source: None,
+            utm_medium: None,
+            utm_campaign: None,
+            asn: None,
+            viewport: None,
+            source: EventSource::Server,
+            event_name: None,
+            agent_id: None,
+            basis: None,
+            signer: None,
+            signature: None,
+            ua_products: None,
+            address_check: None,
+            catalog_version: None,
+        }
+    }
 }
 
 fn default_status() -> u16 {
@@ -199,6 +366,7 @@ mod tests {
             viewport: Some("1440x900".into()),
             source: EventSource::Hybrid,
             event_name: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&ev).unwrap();
         let back: IngestEvent = serde_json::from_str(&json).unwrap();

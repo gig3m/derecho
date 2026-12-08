@@ -359,6 +359,30 @@ function parseUtms(search) {
   };
 }
 
+export function extractUaProducts(ua) {
+  if (!ua) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of ua.split(/[\s();,]+/)) {
+    if (out.length >= 12) break;
+    const token = raw.trim();
+    if (!token || token.includes("://")) continue;
+    const slash = token.indexOf("/");
+    if (slash <= 0 || slash === token.length - 1) continue;
+    const name = token.slice(0, slash);
+    const version = token.slice(slash + 1);
+    if (name.length > 32 || !/^[A-Za-z0-9._-]+$/.test(name) || !/^[A-Za-z0-9]/.test(version)) {
+      continue;
+    }
+    const lower = name.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
 export function shouldTrackEdgePath(method, pathname) {
   if (method !== "GET" && method !== "HEAD") return false;
   if (pathname.startsWith("/.well-known/") || pathname === "/_d.js" || pathname === "/_d") {
@@ -504,6 +528,10 @@ export function createEdgeBridge(opts) {
             viewport,
             source: "js",
             event_name: eventName,
+            ua_products: (() => {
+              const p = extractUaProducts(ua);
+              return p.length ? p : undefined;
+            })(),
           });
         } catch {
           // Never fail visitor responses due to analytics delivery
@@ -558,6 +586,10 @@ export function createEdgeBridge(opts) {
           utm_medium,
           utm_campaign,
           source: "server",
+          ua_products: (() => {
+            const p = extractUaProducts(ua);
+            return p.length ? p : undefined;
+          })(),
         });
       } catch {
         // Never fail visitor responses due to analytics delivery

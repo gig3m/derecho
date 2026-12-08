@@ -1,6 +1,7 @@
 use crate::agents::{AgentRole, role_for_agent};
 use crate::config::GoalConfig;
 use crate::hash::utc_day;
+use crate::wire::ClassificationBasis;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -66,6 +67,9 @@ pub struct AiCrawlerStat {
     pub bot_name: String,
     #[serde(default)]
     pub role: AgentRole,
+    #[serde(default)]
+    pub basis: ClassificationBasis,
+    /// Valid AI hits (`signed_hits + address_verified_hits + declared_hits`); excludes impersonated hits.
     pub hits: i64,
     pub bytes: i64,
     pub status_2xx: i64,
@@ -73,6 +77,25 @@ pub struct AiCrawlerStat {
     pub status_5xx: i64,
     pub verified_hits: i64,
     pub spoofed_hits: i64,
+    #[serde(default)]
+    pub signed_hits: i64,
+    #[serde(default)]
+    pub address_verified_hits: i64,
+    #[serde(default)]
+    pub declared_hits: i64,
+    #[serde(default)]
+    pub impersonated_hits: i64,
+}
+
+impl AiCrawlerStat {
+    /// Total hits to display in the AI agents table (valid hits, or impersonated hits if only impersonated).
+    pub fn display_hits(&self) -> &i64 {
+        if self.hits > 0 {
+            &self.hits
+        } else {
+            &self.impersonated_hits
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,9 +162,19 @@ pub struct RecentEvent {
     pub device: Option<String>,
     pub source: String,
     pub event_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<ClassificationBasis>,
 }
 
 impl RecentEvent {
+    pub fn basis_label(&self) -> &'static str {
+        self.basis
+            .map(ClassificationBasis::display_label)
+            .unwrap_or("—")
+    }
+
     pub fn format_location(&self) -> String {
         let Some(ref cc) = self.country else {
             return "—".to_string();
@@ -521,21 +554,24 @@ pub fn query_overview(
         |r| r.get(0),
     )?;
 
-    let ai_crawler_hits: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(hits), 0)
+    let (ai_crawler_hits, impersonated_hits): (i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(signed_hits + address_verified_hits + declared_hits), 0),
+            COALESCE(SUM(impersonated_hits), 0)
          FROM stats_ai_crawlers_hourly
          WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3",
         params![site_id, from_hour, to_hour],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    let bot_hits: i64 = conn.query_row(
+    let regular_bot_hits: i64 = conn.query_row(
         "SELECT COALESCE(SUM(hits), 0)
          FROM stats_bots_hourly
          WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3",
         params![site_id, from_hour, to_hour],
         |r| r.get(0),
     )?;
+    let bot_hits = regular_bot_hits + impersonated_hits;
 
     Ok(OverviewStats {
         site_id: site_id.to_string(),
@@ -584,23 +620,30 @@ pub fn query_timeseries(
     }
 
     let mut stmt = conn.prepare(
-        "SELECT hour_ts, SUM(hits)
+        "SELECT
+            hour_ts,
+            COALESCE(SUM(signed_hits + address_verified_hits + declared_hits), 0),
+            COALESCE(SUM(impersonated_hits), 0)
          FROM stats_ai_crawlers_hourly
          WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3
          GROUP BY hour_ts",
     )?;
     for row in stmt.query_map(params![site_id, from_hour, to_hour], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
     })? {
-        let (h, hits) = row?;
-        map.entry(h)
-            .or_insert(TimeseriesPoint {
-                hour_ts: h,
-                pageviews: 0,
-                ai_crawler_hits: 0,
-                bot_hits: 0,
-            })
-            .ai_crawler_hits = hits;
+        let (h, valid_hits, imp_hits) = row?;
+        let pt = map.entry(h).or_insert(TimeseriesPoint {
+            hour_ts: h,
+            pageviews: 0,
+            ai_crawler_hits: 0,
+            bot_hits: 0,
+        });
+        pt.ai_crawler_hits = valid_hits;
+        pt.bot_hits += imp_hits;
     }
 
     let mut stmt = conn.prepare(
@@ -620,7 +663,7 @@ pub fn query_timeseries(
                 ai_crawler_hits: 0,
                 bot_hits: 0,
             })
-            .bot_hits = hits;
+            .bot_hits += hits;
     }
 
     Ok(map.into_values().collect())
@@ -704,26 +747,49 @@ pub fn query_ai_crawlers(
             SUM(CASE WHEN status_class = 400 THEN hits ELSE 0 END),
             SUM(CASE WHEN status_class = 500 THEN hits ELSE 0 END),
             SUM(verified_hits),
-            SUM(spoofed_hits)
+            SUM(spoofed_hits),
+            SUM(signed_hits),
+            SUM(address_verified_hits),
+            SUM(declared_hits),
+            SUM(impersonated_hits)
          FROM stats_ai_crawlers_hourly
          WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3
          GROUP BY bot_name
-         ORDER BY total_hits DESC
+         ORDER BY (SUM(signed_hits) + SUM(address_verified_hits) + SUM(declared_hits)) DESC, total_hits DESC
          LIMIT ?4",
     )?;
     let rows = stmt.query_map(params![site_id, from_hour, to_hour, limit as i64], |r| {
         let bot_name: String = r.get(0)?;
         let role = role_for_agent(&bot_name);
+        let signed_hits: i64 = r.get(8)?;
+        let address_verified_hits: i64 = r.get(9)?;
+        let declared_hits: i64 = r.get(10)?;
+        let impersonated_hits: i64 = r.get(11)?;
+        let valid_hits = signed_hits + address_verified_hits + declared_hits;
+        let basis = if signed_hits > 0 {
+            ClassificationBasis::Signed
+        } else if address_verified_hits > 0 {
+            ClassificationBasis::AddressVerified
+        } else if declared_hits > 0 {
+            ClassificationBasis::Declared
+        } else {
+            ClassificationBasis::Impersonated
+        };
         Ok(AiCrawlerStat {
             bot_name,
             role,
-            hits: r.get(1)?,
+            basis,
+            hits: valid_hits,
             bytes: r.get(2)?,
             status_2xx: r.get(3)?,
             status_4xx: r.get(4)?,
             status_5xx: r.get(5)?,
             verified_hits: r.get(6)?,
             spoofed_hits: r.get(7)?,
+            signed_hits,
+            address_verified_hits,
+            declared_hits,
+            impersonated_hits,
         })
     })?;
     rows.collect()
@@ -926,7 +992,8 @@ pub fn query_recent_events_page(
     };
     let sql = format!(
         "SELECT ts, path, status, bytes, referrer_host, traffic_kind, bot_name,
-                ai_referral, country, region, city, browser, os, device, source, event_name
+                ai_referral, country, region, city, browser, os, device, source, event_name,
+                agent_id, basis
          FROM raw_events
          WHERE site_id = ?1{where_kind}
          ORDER BY ts DESC, id DESC
@@ -934,6 +1001,7 @@ pub fn query_recent_events_page(
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![site_id, limit as i64, offset as i64], |r| {
+        let basis_raw: Option<String> = r.get(17)?;
         Ok(RecentEvent {
             ts: r.get(0)?,
             path: r.get(1)?,
@@ -951,6 +1019,10 @@ pub fn query_recent_events_page(
             device: r.get(13)?,
             source: r.get(14)?,
             event_name: r.get(15)?,
+            agent_id: r.get(16)?,
+            basis: basis_raw
+                .as_deref()
+                .and_then(ClassificationBasis::from_str_opt),
         })
     })?;
     rows.collect()
@@ -2323,20 +2395,23 @@ fn query_verified_overview_rollup(
         params![site_id, from_hour, to_hour],
         |r| r.get(0),
     )?;
-    let ai_crawler_hits: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(hits), 0)
+    let (ai_crawler_hits, impersonated_hits): (i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(signed_hits + address_verified_hits + declared_hits), 0),
+            COALESCE(SUM(impersonated_hits), 0)
          FROM stats_ai_crawlers_hourly
          WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3",
         params![site_id, from_hour, to_hour],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let bot_hits: i64 = conn.query_row(
+    let regular_bot_hits: i64 = conn.query_row(
         "SELECT COALESCE(SUM(hits), 0)
          FROM stats_bots_hourly
          WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3",
         params![site_id, from_hour, to_hour],
         |r| r.get(0),
     )?;
+    let bot_hits = regular_bot_hits + impersonated_hits;
     Ok(OverviewStats {
         site_id: site_id.to_string(),
         from_ts,

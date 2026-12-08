@@ -1,11 +1,16 @@
-use crate::wire::TrafficKind;
+use crate::agents::{
+    AddressPolicy, catalog_version, classify_ua_match, classify_ua_products, lookup_agent,
+};
+use crate::wire::{AddressCheck, ClassificationBasis, IngestEvent, TrafficKind};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Classification {
     pub traffic_kind: TrafficKind,
+    pub agent_id: Option<String>,
     pub bot_name: Option<String>,
     pub ai_referral: Option<String>,
+    pub basis: ClassificationBasis,
 }
 
 const AI_REFERRAL_DOMAINS: &[(&str, &str)] = &[
@@ -32,16 +37,20 @@ pub fn classify_request(
     if ua_lower.trim().is_empty() {
         return Classification {
             traffic_kind: TrafficKind::Bot,
+            agent_id: None,
             bot_name: Some("Empty-UA".to_string()),
             ai_referral: None,
+            basis: ClassificationBasis::Pattern,
         };
     }
 
-    if let Some((traffic_kind, canonical, _role)) = crate::agents::classify_ua(&ua_lower) {
+    if let Some(m) = classify_ua_match(&ua_lower) {
         return Classification {
-            traffic_kind,
-            bot_name: Some(canonical),
+            traffic_kind: m.kind,
+            agent_id: Some(m.id),
+            bot_name: Some(m.name),
             ai_referral: None,
+            basis: ClassificationBasis::Declared,
         };
     }
 
@@ -56,8 +65,10 @@ pub fn classify_request(
     {
         return Classification {
             traffic_kind: TrafficKind::Bot,
+            agent_id: None,
             bot_name: Some(extract_client_token(user_agent).unwrap_or_else(|| "GenericBot".into())),
             ai_referral: None,
+            basis: ClassificationBasis::Pattern,
         };
     }
 
@@ -66,19 +77,251 @@ pub fn classify_request(
     if !looks_like_browser(&ua_lower) {
         return Classification {
             traffic_kind: TrafficKind::Bot,
+            agent_id: None,
             bot_name: Some(
                 extract_client_token(user_agent).unwrap_or_else(|| "UnknownClient".into()),
             ),
             ai_referral: None,
+            basis: ClassificationBasis::Pattern,
         };
     }
 
     let ai_referral = detect_ai_referral(referrer_host, utm_source);
     Classification {
         traffic_kind: TrafficKind::Human,
+        agent_id: None,
         bot_name: None,
         ai_referral,
+        basis: ClassificationBasis::None,
     }
+}
+
+/// Extract privacy-safe product names from `Name/version` tokens anywhere in `user_agent`
+/// (including inside comments). Keeps names only: ASCII letters, digits, `.`, `_`, `-`,
+/// max 32 chars each, max 12 names, never keeping versions, URLs, comments, or identifiers.
+pub fn extract_ua_products(user_agent: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in
+        user_agent.split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ';' | ','))
+    {
+        if out.len() >= 12 {
+            break;
+        }
+        let token = raw.trim();
+        if token.is_empty() || token.contains("://") {
+            continue;
+        }
+        let Some((name, version)) = token.split_once('/') else {
+            continue;
+        };
+        if name.is_empty()
+            || name.len() > 32
+            || version.is_empty()
+            || !version
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Sanitize an incoming `ua_products` list so untrusted/buggy collectors can never violate
+/// the privacy & size invariants (ASCII `[A-Za-z0-9._-]`, max 32 chars each, max 12 names).
+pub fn sanitize_ua_products(products: Vec<String>) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in products {
+        if out.len() >= 12 {
+            break;
+        }
+        let name = raw.trim();
+        if name.is_empty() || name.len() > 32 {
+            continue;
+        }
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+        {
+            out.push(name.to_string());
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Apply hub catalog authority to an incoming event at ingest.
+/// - Re-evaluates `ua_products` against the hub's active catalog when the event came from a
+///   collector with an older (or absent) `catalog_version`, so stale collectors still yield the
+///   hub's verdict for newly added tokens (outranking datacenter `Network` and `Human`).
+/// - Normalizes legacy events (older agents without `basis`/`agent_id`) onto the ladder.
+pub fn apply_hub_authority(ev: &mut IngestEvent) {
+    // Enforce evidence field bounds on every event regardless of source.
+    if let Some(products) = ev.ua_products.take() {
+        ev.ua_products = sanitize_ua_products(products);
+    }
+    if let Some(ref mut s) = ev.agent_id
+        && s.len() > 64
+    {
+        s.truncate(s.floor_char_boundary(64));
+    }
+    if let Some(ref mut s) = ev.signer {
+        ev.signer = crate::agents::normalize_signer_host(s);
+    }
+    if let Some(ref mut s) = ev.catalog_version
+        && s.len() > 64
+    {
+        s.truncate(s.floor_char_boundary(64));
+    }
+
+    let hub_ver = catalog_version();
+
+    // Already verified by signature (Phase 3) — preserve rung 1.
+    if ev.basis == Some(ClassificationBasis::Signed) {
+        if ev.catalog_version.is_none() {
+            ev.catalog_version = Some(hub_ver);
+        }
+        return;
+    }
+
+    let same_catalog = ev.catalog_version.as_deref() == Some(hub_ver.as_str());
+    if same_catalog && ev.basis.is_some() {
+        return;
+    }
+
+    // Re-evaluate `ua_products` against the hub's active catalog when present.
+    if let Some(ref products) = ev.ua_products
+        && let Some(m) = classify_ua_products(products)
+    {
+        let canonical_existing = ev
+            .bot_name
+            .as_deref()
+            .map(|b| b.strip_prefix("Impersonating ").unwrap_or(b));
+        let already_same_agent = ev.agent_id.as_deref() == Some(m.id.as_str())
+            || canonical_existing == Some(m.name.as_str());
+
+        if m.kind == TrafficKind::AiCrawler {
+            let addr_check = if already_same_agent {
+                ev.address_check.unwrap_or(match ev.bot_verified {
+                    Some(true) => AddressCheck::InRange,
+                    Some(false) => AddressCheck::OutOfRange,
+                    None => AddressCheck::NoRange,
+                })
+            } else {
+                // Collector did not yet know this agent, so no IP check was run.
+                AddressCheck::NoRange
+            };
+
+            ev.agent_id = Some(m.id);
+            ev.ai_referral = None;
+            ev.address_check = Some(addr_check);
+
+            match addr_check {
+                AddressCheck::InRange => {
+                    ev.traffic_kind = TrafficKind::AiCrawler;
+                    ev.bot_name = Some(m.name);
+                    ev.bot_verified = Some(true);
+                    ev.basis = Some(ClassificationBasis::AddressVerified);
+                }
+                AddressCheck::OutOfRange if m.address_policy == AddressPolicy::Strict => {
+                    ev.traffic_kind = TrafficKind::Bot;
+                    ev.bot_name = Some(format!("Impersonating {}", m.name));
+                    ev.bot_verified = Some(false);
+                    ev.basis = Some(ClassificationBasis::Impersonated);
+                }
+                _ => {
+                    ev.traffic_kind = TrafficKind::AiCrawler;
+                    ev.bot_name = Some(m.name);
+                    ev.bot_verified = None;
+                    ev.basis = Some(ClassificationBasis::Declared);
+                }
+            }
+        } else {
+            ev.traffic_kind = TrafficKind::Bot;
+            ev.agent_id = Some(m.id);
+            ev.bot_name = Some(m.name);
+            ev.bot_verified = None;
+            ev.ai_referral = None;
+            ev.basis = Some(ClassificationBasis::Declared);
+        }
+        ev.catalog_version = Some(hub_ver);
+        return;
+    }
+
+    // Legacy event normalization (older agents without `basis`).
+    if ev.basis.is_none() {
+        match ev.traffic_kind {
+            TrafficKind::Human => {
+                ev.basis = Some(ClassificationBasis::None);
+            }
+            TrafficKind::AiCrawler => {
+                let raw_name = ev
+                    .bot_name
+                    .clone()
+                    .unwrap_or_else(|| "UnknownAI".to_string());
+                let entry = lookup_agent(&raw_name);
+                if ev.agent_id.is_none() {
+                    ev.agent_id = entry.as_ref().map(|e| e.id.clone());
+                }
+                let strict = entry
+                    .as_ref()
+                    .is_some_and(|e| e.address_policy == AddressPolicy::Strict);
+                match ev.bot_verified {
+                    Some(true) => {
+                        ev.address_check = Some(AddressCheck::InRange);
+                        ev.basis = Some(ClassificationBasis::AddressVerified);
+                    }
+                    Some(false) if strict || entry.is_none() => {
+                        ev.address_check = Some(AddressCheck::OutOfRange);
+                        ev.traffic_kind = TrafficKind::Bot;
+                        ev.bot_name = Some(format!("Impersonating {raw_name}"));
+                        ev.basis = Some(ClassificationBasis::Impersonated);
+                    }
+                    _ => {
+                        ev.address_check = Some(AddressCheck::NoRange);
+                        ev.basis = Some(ClassificationBasis::Declared);
+                    }
+                }
+            }
+            TrafficKind::Bot => {
+                if ev
+                    .bot_name
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with("Datacenter:"))
+                {
+                    ev.basis = Some(ClassificationBasis::Network);
+                } else if ev
+                    .bot_name
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with("Impersonating "))
+                {
+                    ev.basis = Some(ClassificationBasis::Impersonated);
+                } else {
+                    ev.basis = Some(ClassificationBasis::Pattern);
+                }
+            }
+        }
+    }
+
+    ev.catalog_version = Some(hub_ver);
 }
 
 fn looks_like_browser(ua_lower: &str) -> bool {
@@ -408,5 +651,97 @@ mod tests {
         assert_eq!(edge.browser.as_deref(), Some("Edge"));
         assert_eq!(edge.os.as_deref(), Some("Windows"));
         assert_eq!(edge.device.as_deref(), Some("desktop"));
+    }
+
+    #[test]
+    fn extract_ua_products_strips_versions_comments_urls_and_identifiers() {
+        let p1 = extract_ua_products(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 ExampleAgent/1.0 (u:0123456789abcdef)",
+        );
+        assert_eq!(
+            p1,
+            vec!["Mozilla", "AppleWebKit", "Chrome", "Safari", "ExampleAgent"]
+        );
+        for tok in &p1 {
+            assert!(!tok.contains('/'));
+            assert!(!tok.contains(':'));
+            assert!(!tok.contains("0123456789"));
+            assert!(!tok.contains("151"));
+            assert!(!tok.contains("Linux"));
+        }
+
+        let p2 = extract_ua_products(
+            "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.4; +https://openai.com/gptbot)",
+        );
+        assert_eq!(p2, vec!["Mozilla", "AppleWebKit", "GPTBot"]);
+
+        // Cap at 12 names and 32 chars each.
+        let long_name = format!("{}/1.0", "A".repeat(33));
+        let many = (0..20)
+            .map(|i| format!("Prod{i}/1.0"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let p3 = extract_ua_products(&format!("{long_name} {many}"));
+        assert_eq!(p3.len(), 12);
+        assert!(p3.iter().all(|n| n.len() <= 32));
+    }
+
+    #[test]
+    fn hub_authority_reclassifies_stale_collector_event_and_outranks_datacenter() {
+        use crate::agents::{
+            AddressPolicy, AgentEntry, AgentRole, reset_to_builtin, set_config_agents,
+        };
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                reset_to_builtin();
+            }
+        }
+        let _guard = ResetGuard;
+        reset_to_builtin();
+
+        // Simulate a stale collector on an older catalog classifying a datacenter browser agent
+        // as Datacenter:AWS before the hub added `FutureAgent`.
+        let mut ev = IngestEvent {
+            site_id: "s1".into(),
+            ts: 1_765_000_000,
+            visitor_hash: [9; 16],
+            path: "/".into(),
+            traffic_kind: TrafficKind::Bot,
+            bot_name: Some("Datacenter:AWS".into()),
+            basis: Some(ClassificationBasis::Network),
+            ua_products: Some(vec![
+                "Mozilla".into(),
+                "AppleWebKit".into(),
+                "Chrome".into(),
+                "Safari".into(),
+                "FutureAgent".into(),
+            ]),
+            asn: Some(16509),
+            catalog_version: Some("2025-01-01.1".into()),
+            ..Default::default()
+        };
+
+        set_config_agents(vec![AgentEntry {
+            id: "future-agent".into(),
+            name: "FutureAgent".into(),
+            operator: "Future".into(),
+            role: AgentRole::Assistant,
+            ua_tokens: vec!["futureagent".into()],
+            signers: vec![],
+            address_feed: None,
+            fallback_cidrs: vec![],
+            address_policy: AddressPolicy::Advisory,
+            ai: None,
+        }])
+        .unwrap();
+
+        apply_hub_authority(&mut ev);
+        assert_eq!(ev.traffic_kind, TrafficKind::AiCrawler);
+        assert_eq!(ev.agent_id.as_deref(), Some("future-agent"));
+        assert_eq!(ev.bot_name.as_deref(), Some("FutureAgent"));
+        assert_eq!(ev.basis, Some(ClassificationBasis::Declared));
+        assert_eq!(ev.address_check, Some(AddressCheck::NoRange));
     }
 }

@@ -361,6 +361,7 @@ mod tests {
             viewport: None,
             source: EventSource::Server,
             event_name: None,
+            ..Default::default()
         };
         let js_hit = IngestEvent {
             source: EventSource::Js,
@@ -393,6 +394,7 @@ mod tests {
             viewport: None,
             source: EventSource::Server,
             event_name: None,
+            ..Default::default()
         };
 
         assert!(
@@ -485,6 +487,7 @@ mod tests {
             viewport: Some("1920x1080".into()),
             source,
             event_name: None,
+            ..Default::default()
         };
 
         let js_view = make_ev("/pricing", 200, EventSource::Js, [1u8; 16]);
@@ -644,6 +647,7 @@ mod tests {
             utm_campaign: None,
             asn: None,
             viewport: Some("1920x1080".into()),
+            ..Default::default()
         };
         let mk_ev = |v: u8, ts: i64, path: &str, ev: &str| {
             let mut e = mk_page(v, ts, path);
@@ -715,5 +719,139 @@ mod tests {
 
         assert!(store.delete_site_funnel("f1", "Signup Flow").unwrap());
         assert!(store.list_site_funnels("f1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn v12_backfill_and_impersonated_hits_move_to_junk_never_assistants() {
+        use crate::wire::{AddressCheck, ClassificationBasis};
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("v12_test.db");
+        let store = SqliteStore::open(WriterConfig {
+            db_path: db_path.clone(),
+            flush_interval_ms: 50,
+            flush_batch_size: 100,
+            dedup_window_secs: 10,
+            retention_days: 90,
+            rollup_retention_days: None,
+        })
+        .unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let hour = now - now.rem_euclid(3600);
+
+        // 1. Seed a legacy pre-V12 row directly and run the V12 backfill SQL to verify history preservation.
+        {
+            let conn = store.open_write_conn().unwrap();
+            conn.execute(
+                "INSERT INTO stats_ai_crawlers_hourly (
+                    site_id, hour_ts, bot_name, status_class, hits, bytes, verified_hits, spoofed_hits
+                 ) VALUES ('s1', ?1, 'GPTBot', 200, 10, 10000, 6, 3)",
+                [hour],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "UPDATE stats_ai_crawlers_hourly
+                 SET address_verified_hits = verified_hits,
+                     impersonated_hits = spoofed_hits,
+                     declared_hits = MAX(0, hits - verified_hits - spoofed_hits);",
+            )
+            .unwrap();
+        }
+
+        // 2. Ingest a verified ChatGPT-User hit, an impersonated ChatGPT-User hit, and a legacy
+        //    (no-evidence-fields) ClaudeBot hit.
+        let verified_assistant = IngestEvent {
+            site_id: "s1".into(),
+            ts: now,
+            visitor_hash: [1; 16],
+            path: "/docs".into(),
+            status: 200,
+            bytes: 2048,
+            traffic_kind: TrafficKind::AiCrawler,
+            bot_name: Some("ChatGPT-User".into()),
+            bot_verified: Some(true),
+            agent_id: Some("chatgpt-user".into()),
+            basis: Some(ClassificationBasis::AddressVerified),
+            address_check: Some(AddressCheck::InRange),
+            ua_products: Some(vec!["Mozilla".into(), "ChatGPT-User".into()]),
+            catalog_version: Some(crate::agents::catalog_version()),
+            ..Default::default()
+        };
+        let impersonated_assistant = IngestEvent {
+            site_id: "s1".into(),
+            ts: now,
+            visitor_hash: [2; 16],
+            path: "/docs".into(),
+            status: 200,
+            bytes: 1024,
+            traffic_kind: TrafficKind::Bot,
+            bot_name: Some("Impersonating ChatGPT-User".into()),
+            bot_verified: Some(false),
+            agent_id: Some("chatgpt-user".into()),
+            basis: Some(ClassificationBasis::Impersonated),
+            address_check: Some(AddressCheck::OutOfRange),
+            ua_products: Some(vec!["Mozilla".into(), "ChatGPT-User".into()]),
+            catalog_version: Some(crate::agents::catalog_version()),
+            ..Default::default()
+        };
+        // Legacy event from an older agent (no basis/agent_id/catalog_version)
+        let legacy_crawler = IngestEvent {
+            site_id: "s1".into(),
+            ts: now,
+            visitor_hash: [3; 16],
+            path: "/blog".into(),
+            status: 200,
+            bytes: 512,
+            traffic_kind: TrafficKind::AiCrawler,
+            bot_name: Some("ClaudeBot".into()),
+            bot_verified: None,
+            ..Default::default()
+        };
+
+        assert!(store.writer().try_send_events(vec![
+            verified_assistant,
+            impersonated_assistant,
+            legacy_crawler,
+        ]));
+        store.writer().flush_blocking();
+
+        let report = store
+            .query_report("s1", now - 3600, now + 3600, 10)
+            .unwrap();
+
+        // Valid AI hits = GPTBot (6 verified + 1 declared = 7) + ChatGPT-User (1 verified) + ClaudeBot (1 declared) = 9
+        assert_eq!(report.overview.ai_crawler_hits, 9);
+        // Junk (bot_hits) = GPTBot impersonated (3) + ChatGPT-User impersonated (1) = 4
+        assert_eq!(report.overview.bot_hits, 4);
+
+        let gpt = report
+            .ai_crawlers
+            .iter()
+            .find(|c| c.bot_name == "GPTBot")
+            .unwrap();
+        assert_eq!(gpt.address_verified_hits, 6);
+        assert_eq!(gpt.declared_hits, 1);
+        assert_eq!(gpt.impersonated_hits, 3);
+        assert_eq!(gpt.hits, 7);
+        assert_eq!(gpt.basis, ClassificationBasis::AddressVerified);
+
+        let chatgpt = report
+            .ai_crawlers
+            .iter()
+            .find(|c| c.bot_name == "ChatGPT-User")
+            .unwrap();
+        assert_eq!(chatgpt.hits, 1);
+        assert_eq!(chatgpt.impersonated_hits, 1);
+        assert_eq!(chatgpt.role, crate::agents::AgentRole::Assistant);
+
+        // Recent events expose basis and agent_id.
+        let conn = store.read_conn().unwrap();
+        let recent = query::query_recent_events(&conn, "s1", 10).unwrap();
+        assert!(recent.iter().any(|e| {
+            e.bot_name.as_deref() == Some("Impersonating ChatGPT-User")
+                && e.basis == Some(ClassificationBasis::Impersonated)
+                && e.agent_id.as_deref() == Some("chatgpt-user")
+        }));
     }
 }

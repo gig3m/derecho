@@ -204,11 +204,18 @@ async fn e2e_agent_tails_caddy_log_ships_zstd_batch_and_dedups_with_js_beacon() 
     assert_eq!(report.overview.js_only_views, 0);
     assert_eq!(report.overview.unique_visitors, 2);
     assert_eq!(report.overview.ai_referral_views, 1);
-    assert_eq!(report.overview.ai_crawler_hits, 1);
+    // Spoofed GPTBot (outside OpenAI's strict IP range) counts as Junk (bot_hits), not AI crawlers.
+    assert_eq!(report.overview.ai_crawler_hits, 0);
+    assert_eq!(report.overview.bot_hits, 1);
     assert_eq!(report.ai_crawlers.len(), 1);
     assert_eq!(report.ai_crawlers[0].bot_name, "GPTBot");
     assert_eq!(report.ai_crawlers[0].bytes, 5000);
     assert_eq!(report.ai_crawlers[0].spoofed_hits, 1);
+    assert_eq!(report.ai_crawlers[0].impersonated_hits, 1);
+    assert_eq!(
+        report.ai_crawlers[0].basis,
+        derecho_core::wire::ClassificationBasis::Impersonated
+    );
     assert_eq!(report.ai_crawlers[0].verified_hits, 0);
     assert_eq!(report.agents.len(), 1);
     assert_eq!(report.agents[0].agent_id, "e2e-web-01");

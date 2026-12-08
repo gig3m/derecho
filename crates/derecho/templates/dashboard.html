@@ -263,7 +263,7 @@
                 <th>Agent</th>
                 <th>Role</th>
                 <th class="num">Hits</th>
-                <th class="num">Verified</th>
+                <th class="num">Basis</th>
                 <th class="num">2xx</th>
                 <th class="num">4xx</th>
                 <th class="num">Bytes</th>
@@ -274,10 +274,8 @@
               <tr>
                 <td class="mono">{{ row.bot_name }}</td>
                 <td class="muted">{{ row.role.display_label() }}</td>
-                <td class="num">{{ self.num(row.hits) }}</td>
-                <td class="num muted">
-                  {% if row.verified_hits > 0 && row.spoofed_hits == 0 %}verified{% else if row.spoofed_hits > 0 && row.verified_hits == 0 %}spoofed{% else if row.verified_hits > 0 || row.spoofed_hits > 0 %}{{ row.verified_hits }}/{{ row.hits }}{% else %}unlisted{% endif %}
-                </td>
+                <td class="num">{{ self.num(row.display_hits()) }}</td>
+                <td class="num muted">{{ row.basis.display_label() }}</td>
                 <td class="num muted">{{ row.status_2xx }}</td>
                 <td class="num muted">{{ row.status_4xx }}</td>
                 <td class="num muted" data-bytes="{{ row.bytes }}">{{ row.bytes }}</td>
@@ -566,6 +564,7 @@
               <th>Location</th>
               <th>Client</th>
               <th>Referrer</th>
+              <th>Basis</th>
               <th>Capture</th>
               <th class="num">Status</th>
             </tr>
@@ -580,6 +579,7 @@
               <td class="mono muted">
                 {% if let Some(ai) = ev.ai_referral %}<span class="ai-note">{{ ai }}</span> {% endif %}{% if let Some(r) = ev.referrer_host %}{{ r }}{% else if ev.traffic_kind == "ai_crawler" %}<span class="ai-note">AI crawler</span>{% else if ev.traffic_kind != "human" %}automated{% else %}direct{% endif %}
               </td>
+              <td class="muted">{{ ev.basis_label() }}</td>
               <td><span class="cap-badge cap-{{ ev.source }}" title="{{ ev.source_tooltip() }}">{{ ev.source_label() }}</span></td>
               <td class="num {% if ev.status >= 400 %}status-err{% else %}muted{% endif %}">{{ ev.status }}</td>
             </tr>

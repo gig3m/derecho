@@ -722,6 +722,7 @@ async fn run_test_hit(
                 viewport: None,
                 source: EventSource::Server,
                 event_name: None,
+                ..Default::default()
             },
             IngestEvent {
                 site_id: site_id.into(),
@@ -748,6 +749,7 @@ async fn run_test_hit(
                 viewport: None,
                 source: EventSource::Server,
                 event_name: None,
+                ..Default::default()
             },
         ],
     };
