@@ -8,8 +8,12 @@ import {
   AI_CRAWLERS,
   KNOWN_BOTS,
   AI_REFERRAL_DOMAINS,
+  canonicalizeIp,
   computeVisitorHash,
+  createEdgeBridge,
   extractUaProducts,
+  normalizePath,
+  parseUtms,
 } from "../src/core.js";
 import { createCloudflareWorkerHandler } from "../src/cloudflare-worker.js";
 import { createCloudflarePagesMiddleware } from "../src/cloudflare-pages.js";
@@ -229,6 +233,86 @@ assert.equal(shipped[3].events[0].city, "San Francisco");
 assert.equal(shipped[4].agent_id, "netlify-edge:mysite");
 assert.equal(shipped[4].events[0].bot_name, "ClaudeBot");
 
+// 4. Shared normalization parity with Rust derecho-core (#7)
+assert.equal(normalizePath("/pricing/"), "/pricing");
+assert.equal(normalizePath("/"), "/");
+assert.equal(normalizePath("/docs/index.html"), "/docs");
+assert.equal(parseUtms("?utm_campaign=hello%20world&utm_source=NewsLetter").utm_campaign, "hello%20world");
+assert.equal(canonicalizeIp("2001:0db8:0000:0000:0000:0000:0000:0001"), "2001:db8::1");
+assert.equal(canonicalizeIp("2001:DB8::1"), "2001:db8::1");
+assert.equal(canonicalizeIp("::ffff:192.0.2.128"), "192.0.2.128");
+const saltTest = new Uint8Array(32).fill(7);
+assert.equal(
+  await computeVisitorHash(saltTest, "s", "2001:0db8:0000:0000:0000:0000:0000:0001", "UA"),
+  await computeVisitorHash(saltTest, "s", "2001:db8::1", "UA"),
+  "expanded and compressed IPv6 must produce identical visitor_hash"
+);
+
+// Referrer www. stripping parity & delivery retry/error telemetry (#8)
+const refWaits = [];
+const prevFetch = globalThis.fetch;
+const refShipped = [];
+let failAttempts = 0;
+const deliveryErrors = [];
+globalThis.fetch = async (url, init) => {
+  if (String(url).includes("/ingest/v1/salt")) {
+    return new Response(JSON.stringify({ day: "2026-12-08", salt_hex: "07".repeat(32) }), { status: 200 });
+  }
+  const body = JSON.parse(init.body);
+  if (body.events[0].path === "/retry-test") {
+    failAttempts++;
+    if (failAttempts <= 2) return new Response("rate limited", { status: 429 });
+  }
+  if (body.events[0].path === "/hard-fail") {
+    return new Response("payment required", { status: 402 });
+  }
+  refShipped.push(body);
+  return new Response(JSON.stringify({ accepted: 1, dropped: 0 }), { status: 200 });
+};
+const bridge = createEdgeBridge({
+  hubUrl: "https://in.derecho.dev",
+  token: "tok",
+  siteId: "mysite",
+  selfHosts: ["example.com"],
+  retryBaseMs: 0,
+  maxRetries: 2,
+  onDeliveryError: (err) => deliveryErrors.push(err),
+});
+await bridge.handleBeaconPost(
+  new Request("https://example.com/_d", {
+    method: "POST",
+    headers: { Origin: "https://example.com", "CF-Connecting-IP": "198.51.100.1", "User-Agent": "Chrome/131.0" },
+    body: JSON.stringify({ s: "mysite", p: "/pricing/?utm_campaign=hello%20world", r: "https://www.google.com/search?q=derecho" }),
+  }),
+  { waitUntil: (p) => refWaits.push(p) }
+);
+await bridge.handleBeaconPost(
+  new Request("https://example.com/_d", {
+    method: "POST",
+    headers: { Origin: "https://example.com", "CF-Connecting-IP": "198.51.100.1", "User-Agent": "Chrome/131.0" },
+    body: JSON.stringify({ s: "mysite", p: "/retry-test" }),
+  }),
+  { waitUntil: (p) => refWaits.push(p) }
+);
+await bridge.handleBeaconPost(
+  new Request("https://example.com/_d", {
+    method: "POST",
+    headers: { Origin: "https://example.com", "CF-Connecting-IP": "198.51.100.1", "User-Agent": "Chrome/131.0" },
+    body: JSON.stringify({ s: "mysite", p: "/hard-fail" }),
+  }),
+  { waitUntil: (p) => refWaits.push(p) }
+);
+await Promise.all(refWaits);
+globalThis.fetch = prevFetch;
+
+assert.equal(refShipped[0].events[0].path, "/pricing");
+assert.equal(refShipped[0].events[0].utm_campaign, "hello%20world");
+assert.equal(refShipped[0].events[0].referrer_host, "google.com");
+assert.equal(failAttempts, 3, "429 should retry up to 2 times and succeed on 3rd attempt");
+assert.equal(refShipped.length, 2, "normal + retried event delivered; 402 hard-fail not delivered");
+assert.equal(deliveryErrors.length, 1, "402 non-retryable failure reported to onDeliveryError");
+assert.equal(deliveryErrors[0].status, 402);
+
 console.log(
-  `ALL @derecho/edge PARITY TESTS PASSED (${AI_CRAWLERS.length} AI crawlers, ${KNOWN_BOTS.length} bots, ${AI_REFERRAL_DOMAINS.length} AI referrals, 4 platform adapters verified).`
+  `ALL @derecho/edge PARITY TESTS PASSED (${AI_CRAWLERS.length} AI crawlers, ${KNOWN_BOTS.length} bots, ${AI_REFERRAL_DOMAINS.length} AI referrals, 4 platform adapters, normalization & retry verified).`
 );

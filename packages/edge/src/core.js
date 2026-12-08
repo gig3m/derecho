@@ -159,10 +159,81 @@ function bytesToHex(bytes) {
   return out;
 }
 
+function formatIpv6Rfc5952(ip) {
+  let s = ip.toLowerCase();
+  // Strip optional brackets or zone ID
+  if (s.startsWith("[") && s.endsWith("]")) s = s.slice(1, -1);
+  const zoneIdx = s.indexOf("%");
+  if (zoneIdx >= 0) s = s.slice(0, zoneIdx);
+
+  // Convert embedded trailing IPv4 (e.g. ::ffff:192.0.2.128) to two 16-bit hex groups
+  const v4Match = s.match(/^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4Match) {
+    const octets = [v4Match[2], v4Match[3], v4Match[4], v4Match[5]].map(Number);
+    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return ip;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    s = `${v4Match[1]}${hi}:${lo}`;
+  }
+
+  const parts = s.split("::");
+  if (parts.length > 2) return ip;
+  const left = parts[0] ? parts[0].split(":") : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(":") : [];
+  const missing = parts.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (parts.length === 1 && left.length !== 8)) return ip;
+
+  const rawGroups = [...left, ...Array(missing).fill("0"), ...right];
+  if (rawGroups.length !== 8) return ip;
+  const groups = [];
+  for (const g of rawGroups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return ip;
+    groups.push(parseInt(g, 16));
+  }
+
+  // IPv4-mapped IPv6 (::ffff:a.b.c.d) -> canonical IPv4 string, matching Rust canonicalize_ip
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    return `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+  }
+
+  // RFC 5952: compress the longest run of >= 2 consecutive zero groups (first wins ties)
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) curStart = i;
+      curLen++;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen < 2) {
+    return groups.map((g) => g.toString(16)).join(":");
+  }
+  const head = groups.slice(0, bestStart).map((g) => g.toString(16)).join(":");
+  const tail = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(":");
+  return `${head}::${tail}`;
+}
+
 export function canonicalizeIp(ip) {
   const trimmed = (ip || "").trim();
-  const mapped = trimmed.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
-  return mapped ? mapped[1] : trimmed;
+  if (!trimmed) return "";
+  if (trimmed.includes(":")) return formatIpv6Rfc5952(trimmed);
+  return trimmed;
 }
 
 export async function computeVisitorHash(saltBytes, siteId, ip, userAgent) {
@@ -220,8 +291,8 @@ function stripWww(h) {
 function extractReferrerHost(referrer, selfHosts) {
   if (!referrer) return undefined;
   try {
-    const host = new URL(referrer).hostname.toLowerCase();
-    if (!host || selfHosts.has(stripWww(host))) return undefined;
+    const host = stripWww(new URL(referrer).hostname);
+    if (!host || selfHosts.has(host)) return undefined;
     return host;
   } catch {
     return undefined;
@@ -339,24 +410,35 @@ export function parseClient(userAgent) {
   return { browser, os, device };
 }
 
-function normalizePath(rawPath) {
+export function normalizePath(rawPath) {
   if (!rawPath) return "/";
   const idx = rawPath.indexOf("?");
   let p = idx >= 0 ? rawPath.slice(0, idx) : rawPath;
   if (!p.startsWith("/")) p = `/${p}`;
   if (p === "/index.html") p = "/";
   else if (p.endsWith("/index.html")) p = p.slice(0, -"/index.html".length) || "/";
+  while (p.length > 1 && p.endsWith("/")) {
+    p = p.slice(0, -1);
+  }
   return p.slice(0, 2048);
 }
 
-function parseUtms(search) {
+export function parseUtms(search) {
   if (!search) return {};
-  const params = new URLSearchParams(search);
-  return {
-    utm_source: params.get("utm_source")?.trim() || undefined,
-    utm_medium: params.get("utm_medium")?.trim() || undefined,
-    utm_campaign: params.get("utm_campaign")?.trim() || undefined,
-  };
+  const q = search.startsWith("?") ? search.slice(1) : search;
+  const out = {};
+  for (const pair of q.split("&")) {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const k = pair.slice(0, eq).toLowerCase();
+    const v = pair.slice(eq + 1).trim();
+    if (!v) continue;
+    const clean = v.slice(0, 64);
+    if (k === "utm_source") out.utm_source = clean;
+    else if (k === "utm_medium") out.utm_medium = clean;
+    else if (k === "utm_campaign") out.utm_campaign = clean;
+  }
+  return out;
 }
 
 export function extractUaProducts(ua) {
@@ -438,21 +520,53 @@ export function createEdgeBridge(opts) {
   const version = opts.version || `${platform}-${EDGE_VERSION}`;
   const selfHosts = new Set((opts.selfHosts || []).map(stripWww));
 
+  const maxRetries = Number.isInteger(opts.maxRetries) ? Math.max(0, Math.min(opts.maxRetries, 3)) : 2;
+  const retryBaseMs = Number.isInteger(opts.retryBaseMs) ? Math.max(0, opts.retryBaseMs) : 150;
+  const onDeliveryError = typeof opts.onDeliveryError === "function" ? opts.onDeliveryError : null;
+
   async function shipEvent(event) {
-    if (!hubUrl || !token) return;
-    await fetch(`${hubUrl}/ingest/v1/batch`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        agent_id: agentId,
-        version,
-        spool_depth: 0,
-        events: [event],
-      }),
+    if (!hubUrl || !token) return false;
+    const body = JSON.stringify({
+      agent_id: agentId,
+      version,
+      spool_depth: 0,
+      events: [event],
     });
+    let lastStatus = 0;
+    let lastError = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const res = await fetch(`${hubUrl}/ingest/v1/batch`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body,
+        });
+        if (res.ok) return true;
+        lastStatus = res.status;
+        // Retry only transient upstream failures (429 rate-limit, 5xx backpressure).
+        const retryable = res.status === 429 || res.status >= 500;
+        if (!retryable || attempt === maxRetries) break;
+      } catch (err) {
+        lastError = err;
+        if (attempt === maxRetries) break;
+      }
+      const delayMs = retryBaseMs * (attempt + 1);
+      if (delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+    const info = { status: lastStatus, attempts: maxRetries + 1, error: lastError };
+    if (onDeliveryError) {
+      try {
+        onDeliveryError(info);
+      } catch {}
+    } else if (typeof console !== "undefined" && typeof console.error === "function") {
+      console.error("[derecho-edge] failed to deliver event", info);
+    }
+    return false;
   }
 
   function isAllowedOrigin(request, requestUrl) {

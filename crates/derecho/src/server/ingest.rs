@@ -11,7 +11,7 @@ use derecho_core::client::{build_client_event, extract_client_ip};
 use derecho_core::hash::{day_expiry_ts, next_utc_day, utc_day};
 use derecho_core::wire::{BatchAck, BatchPayload, EventSource, SaltResponse, TrafficKind};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -49,6 +49,49 @@ fn authorize_agent(state: &AppState, headers: &HeaderMap) -> bool {
 const MAX_BATCH_EVENTS: usize = 5_000;
 const MAX_PATH_BYTES: usize = 2048;
 const MAX_FIELD_BYTES: usize = 256;
+const MAX_SEEN_BATCHES: usize = 8_192;
+const SEEN_BATCH_TTL_SECS: i64 = 86_400;
+
+#[derive(Default)]
+struct BatchDedupInner {
+    seen: HashMap<(String, u64), i64>,
+    order: VecDeque<(String, u64)>,
+}
+
+/// Bounded 24-hour idempotency cache for `(agent_id, batch_id)` so retried agent batches
+/// after a lost HTTP response are never double-counted in OSS hub ingestion.
+#[derive(Default)]
+pub struct BatchIdDeduper {
+    inner: Mutex<BatchDedupInner>,
+}
+
+impl BatchIdDeduper {
+    pub fn has_seen(&self, agent_id: &str, batch_id: u64, now_ts: i64) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (agent_id.to_string(), batch_id);
+        match guard.seen.get(&key).copied() {
+            Some(ts) if now_ts.saturating_sub(ts) <= SEEN_BATCH_TTL_SECS => true,
+            Some(_) => {
+                guard.seen.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn record(&self, agent_id: &str, batch_id: u64, now_ts: i64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (agent_id.to_string(), batch_id);
+        if guard.seen.insert(key.clone(), now_ts).is_none() {
+            guard.order.push_back(key);
+            while guard.order.len() > MAX_SEEN_BATCHES {
+                if let Some(old) = guard.order.pop_front() {
+                    guard.seen.remove(&old);
+                }
+            }
+        }
+    }
+}
 
 fn truncate_str(s: &mut String, max_bytes: usize) {
     if s.len() > max_bytes {
@@ -178,6 +221,7 @@ pub async fn handle_get_sites(State(state): State<AppState>, headers: HeaderMap)
 
 pub async fn handle_batch(
     State(state): State<AppState>,
+    Extension(batch_dedup): Extension<Arc<BatchIdDeduper>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -216,6 +260,17 @@ pub async fn handle_batch(
             return (StatusCode::BAD_REQUEST, format!("invalid batch JSON: {e}")).into_response();
         }
     };
+
+    let now = Utc::now().timestamp();
+    if let Some(bid) = payload.batch_id
+        && batch_dedup.has_seen(&payload.agent_id, bid, now)
+    {
+        return Json(BatchAck {
+            accepted: 0,
+            dropped: 0,
+        })
+        .into_response();
+    }
 
     // Drop events for unconfigured site IDs so rogue/misconfigured agents cannot pollute storage.
     let total_in = payload.events.len();
@@ -262,7 +317,6 @@ pub async fn handle_batch(
         ts: i64,
     }
 
-    let now = Utc::now().timestamp();
     // Collect fresh browser-confirmed goal hits before moving `valid_events` to the writer.
     let goal_hits: Vec<PendingGoalHit> = if state.webhooks.is_enabled() && count > 0 {
         let mut hits = Vec::new();
@@ -308,6 +362,10 @@ pub async fn handle_batch(
             }),
         )
             .into_response();
+    }
+
+    if let Some(bid) = payload.batch_id {
+        batch_dedup.record(&payload.agent_id, bid, now);
     }
 
     for hit in goal_hits {
