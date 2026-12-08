@@ -99,9 +99,30 @@ struct OverviewTemplate {
     overall_status_label: String,
 }
 
+fn fmt_num(n: i64) -> String {
+    let neg = n < 0;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    for (i, ch) in digits.chars().enumerate() {
+        let rem = digits.len() - i;
+        if i > 0 && rem.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 impl OverviewTemplate {
     fn enc(value: &str) -> String {
         url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    }
+
+    fn num(&self, n: &i64) -> String {
+        fmt_num(*n)
     }
 
     fn url_self(&self) -> String {
@@ -138,6 +159,8 @@ struct DashboardTemplate {
     automated_requests: i64,
     req_delta: Option<String>,
     has_auth: bool,
+    is_zero_data: bool,
+    tracking_snippet: String,
     report: SiteReport,
     recent_events: Vec<RecentEvent>,
     max_pageviews: i64,
@@ -147,6 +170,10 @@ struct DashboardTemplate {
 impl DashboardTemplate {
     fn enc(value: &str) -> String {
         url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    }
+
+    fn num(&self, n: &i64) -> String {
+        fmt_num(*n)
     }
 
     fn build_url(&self, hours: i64, activity: &str, f: &ReportFilter) -> String {
@@ -284,9 +311,7 @@ fn render_login_html(state: &AppState, error_msg: Option<&str>) -> String {
         ),
     };
     let error_html = match error_msg {
-        Some(msg) => format!(
-            r#"<p class="login-error" role="alert" style="color:#f87171;font-size:13px;margin:0 0 14px;">{msg}</p>"#
-        ),
+        Some(msg) => format!(r#"<p class="login-error" role="alert">{msg}</p>"#),
         None => String::new(),
     };
     format!(
@@ -519,9 +544,7 @@ pub struct SetupPasswordForm {
 
 fn render_setup_password_html(code: Option<&str>, error_msg: Option<&str>) -> String {
     let error_html = match error_msg {
-        Some(msg) => format!(
-            r#"<p class="login-error" role="alert" style="color:#f87171;font-size:13px;margin:0 0 14px;">{msg}</p>"#
-        ),
+        Some(msg) => format!(r#"<p class="login-error" role="alert">{msg}</p>"#),
         None => String::new(),
     };
     let body = match code {
@@ -1423,6 +1446,14 @@ pub async fn handle_dashboard(
     let timeseries_json = serde_json::to_string(&report.timeseries).unwrap_or_else(|_| "[]".into());
     let has_auth = state.has_dashboard_auth();
 
+    let is_zero_data = active_filters.is_empty()
+        && report.overview.pageviews == 0
+        && server_requests == 0
+        && report.overview.ai_crawler_hits == 0
+        && report.overview.ai_referral_views == 0;
+    let tracking_snippet =
+        format!("<script defer src=\"/_d.js\" data-site=\"{site_id}\"></script>");
+
     let tmpl = DashboardTemplate {
         site_id,
         sites,
@@ -1442,6 +1473,8 @@ pub async fn handle_dashboard(
         automated_requests,
         req_delta,
         has_auth,
+        is_zero_data,
+        tracking_snippet,
         report,
         recent_events,
         max_pageviews,

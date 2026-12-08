@@ -18,6 +18,7 @@
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
+  <a href="#main-content" class="skip-link">Skip to content</a>
   <header class="topbar">
     <div class="topbar-left">
       <a href="/?hours={{ hours }}" class="wordmark" title="All sites overview">derecho<span class="wordmark-slash">/</span></a>
@@ -66,7 +67,7 @@
     </div>
   </header>
 
-  <main class="wrap">
+  <main id="main-content" class="wrap">
     {% if !active_filters.is_empty() %}
     <div class="filter-bar" role="status">
       <span class="muted">Filtered by:</span>
@@ -123,7 +124,7 @@
           <div class="kpi-val muted">&mdash;</div>
           <div class="kpi-sub">Requires d.js</div>
           {% else %}
-          <div class="kpi-val human">{{ report.overview.pageviews }}</div>
+          <div class="kpi-val human">{{ self.num(report.overview.pageviews) }}</div>
           <div class="kpi-sub">{{ report.sessions.format_pages_per_visit() }} per visit</div>
           {% endif %}
         </a>
@@ -133,24 +134,24 @@
           <div class="kpi-val muted">&mdash;</div>
           <div class="kpi-sub">Requires d.js</div>
           {% else %}
-          <div class="kpi-val">{{ report.overview.unique_visitors }}</div>
-          <div class="kpi-sub">{{ report.sessions.visits }} visits · {{ report.sessions.bounce_rate_pct }}% bounce · {{ report.sessions.format_duration() }}</div>
+          <div class="kpi-val">{{ self.num(report.overview.unique_visitors) }}</div>
+          <div class="kpi-sub">{{ self.num(report.sessions.visits) }} visits · {{ report.sessions.bounce_rate_pct }}% bounce · {{ report.sessions.format_duration() }}</div>
           {% endif %}
         </a>
         <a class="kpi kpi-link" href="/sites/{{ site_id }}/ai-referrals?hours={{ hours }}">
           <div class="kpi-label">AI referrals {% if let Some(d) = ai_ref_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}<span class="kpi-arrow" aria-hidden="true">&nearr;</span></div>
-          <div class="kpi-val ai">{{ report.overview.ai_referral_views }}</div>
+          <div class="kpi-val ai">{{ self.num(report.overview.ai_referral_views) }}</div>
           <div class="kpi-sub">From AI search</div>
         </a>
         <a class="kpi kpi-link" href="/sites/{{ site_id }}/ai-crawlers?hours={{ hours }}">
           <div class="kpi-label">AI crawlers {% if let Some(d) = ai_crawl_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}<span class="kpi-arrow" aria-hidden="true">&nearr;</span></div>
-          <div class="kpi-val ai">{{ report.overview.ai_crawler_hits }}</div>
+          <div class="kpi-val ai">{{ self.num(report.overview.ai_crawler_hits) }}</div>
           <div class="kpi-sub">LLM bots &amp; fetchers</div>
         </a>
-        <a class="kpi kpi-link" href="/sites/{{ site_id }}/requests?hours={{ hours }}" title="{{ unverified_requests }} unverified browser-like requests, {{ automated_requests }} automated/monitor/crawler requests">
-          <div class="kpi-label">Log requests {% if let Some(d) = req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}<span class="kpi-arrow" aria-hidden="true">&nearr;</span></div>
-          <div class="kpi-val">{{ server_requests }}</div>
-          <div class="kpi-sub">{{ unverified_requests }} unverified · {{ automated_requests }} automated</div>
+        <a class="kpi kpi-link" href="/sites/{{ site_id }}/requests?hours={{ hours }}" title="{{ self.num(unverified_requests) }} unverified browser-like requests, {{ self.num(automated_requests) }} automated/monitor/crawler requests">
+          <div class="kpi-label">Requests {% if let Some(d) = req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}<span class="kpi-arrow" aria-hidden="true">&nearr;</span></div>
+          <div class="kpi-val">{{ self.num(server_requests) }}</div>
+          <div class="kpi-sub">{{ self.num(unverified_requests) }} unverified · {{ self.num(automated_requests) }} automated</div>
         </a>
       </div>
 
@@ -170,13 +171,24 @@
         <p class="empty">No traffic recorded in this time window yet.</p>
         {% else %}
         <div class="chart-wrap">
-          <canvas id="ts-chart" data-hours="{{ hours }}" data-mode="{% if is_log_only %}requests{% else %}visits{% endif %}" data-series="{{ timeseries_json }}"></canvas>
+          <canvas id="ts-chart" tabindex="0" role="img" aria-label="Traffic over time chart. Use left and right arrow keys to inspect buckets." data-hours="{{ hours }}" data-mode="{% if is_log_only %}requests{% else %}visits{% endif %}" data-series="{{ timeseries_json }}"></canvas>
           <div id="chart-tooltip" class="chart-tooltip" role="status" aria-live="polite"></div>
         </div>
         {% endif %}
       </div>
     </section>
 
+    {% if is_zero_data %}
+    <section class="onboarding-card" aria-label="Site setup">
+      <h2>Waiting for first traffic on {{ site_id }}</h2>
+      <p>Add the lightweight script tag to your site's <code class="mono">&lt;head&gt;</code> (or point a server log agent at this hub) to start recording verified visitors, goals, and AI crawlers.</p>
+      <div class="onboarding-snippet">
+        <code>{{ tracking_snippet }}</code>
+        <button type="button" class="copy-btn nav-link" data-copy="{{ tracking_snippet }}">Copy</button>
+      </div>
+      <p style="margin-top: 12px; margin-bottom: 0;">Need the direct hub URL, edge middleware, or log agent setup? <a href="/settings?site={{ site_id }}#site-{{ site_id }}" class="drill-link" style="color: var(--human); font-weight: 500;">Open site settings &rarr;</a></p>
+    </section>
+    {% else %}
     <div class="grid-2">
       <section class="block">
         <h2>{% if is_log_only %}Top requested paths{% else %}Top pages{% endif %}</h2>
@@ -198,7 +210,7 @@
                   <span class="bar-fill" style="width: {{ row.pageviews * 100 / max_pageviews }}%"></span>
                   <a href="{{ self.url_filter("page", row.path) }}" class="path-label drill-link">{{ row.path }}</a>
                 </td>
-                <td class="num" title="{{ row.hybrid_views }} browser + logs, {{ row.server_only_views }} logs-only, {{ row.js_only_views }} browser-only">{{ row.pageviews }}</td>
+                <td class="num" title="{{ self.num(row.hybrid_views) }} browser + logs, {{ self.num(row.server_only_views) }} logs-only, {{ self.num(row.js_only_views) }} browser-only">{{ self.num(row.pageviews) }}</td>
               </tr>
               {% endfor %}
             </tbody>
@@ -227,7 +239,7 @@
                   <a href="{{ self.url_filter("ref", row.referrer_host) }}" class="drill-link">{{ row.referrer_host }}</a>
                   {% if let Some(ai) = row.ai_referral %}<span class="ai-note">{{ ai }}</span>{% endif %}
                 </td>
-                <td class="num">{{ row.hits }}</td>
+                <td class="num">{{ self.num(row.hits) }}</td>
               </tr>
               {% endfor %}
             </tbody>
@@ -259,7 +271,7 @@
               {% for row in report.ai_crawlers %}
               <tr>
                 <td class="mono">{{ row.bot_name }}</td>
-                <td class="num">{{ row.hits }}</td>
+                <td class="num">{{ self.num(row.hits) }}</td>
                 <td class="num muted">
                   {% if row.verified_hits > 0 && row.spoofed_hits == 0 %}verified{% else if row.spoofed_hits > 0 && row.verified_hits == 0 %}spoofed{% else if row.verified_hits > 0 || row.spoofed_hits > 0 %}{{ row.verified_hits }}/{{ row.hits }}{% else %}unlisted{% endif %}
                 </td>
@@ -345,7 +357,7 @@
               {% for row in report.geo_locations %}
               <tr>
                 <td><a href="{{ self.url_location(row.country, row.city) }}" class="drill-link">{{ row.format_label() }}</a></td>
-                <td class="num">{{ row.hits }}</td>
+                <td class="num">{{ self.num(row.hits) }}</td>
               </tr>
               {% endfor %}
             </tbody>
@@ -364,7 +376,7 @@
               {% for row in report.geo %}
               <tr>
                 <td class="mono">{{ row.country }}</td>
-                <td class="num">{{ row.hits }}</td>
+                <td class="num">{{ self.num(row.hits) }}</td>
               </tr>
               {% endfor %}
             </tbody>
@@ -392,7 +404,7 @@
               {% for row in report.browsers %}
               <tr>
                 <td><a href="{{ self.url_filter("browser", row.name) }}" class="drill-link">{{ row.name }}</a></td>
-                <td class="num">{{ row.hits }}</td>
+                <td class="num">{{ self.num(row.hits) }}</td>
               </tr>
               {% endfor %}
             </tbody>
@@ -411,7 +423,7 @@
               {% for row in report.operating_systems %}
               <tr>
                 <td><a href="{{ self.url_filter("os", row.name) }}" class="drill-link">{{ row.name }}</a></td>
-                <td class="num">{{ row.hits }}</td>
+                <td class="num">{{ self.num(row.hits) }}</td>
               </tr>
               {% endfor %}
             </tbody>
@@ -427,7 +439,7 @@
               {% for row in report.devices %}
               <tr>
                 <td><a href="{{ self.url_filter("device", row.name) }}" class="drill-link">{{ row.name }}</a></td>
-                <td class="num">{{ row.hits }}</td>
+                <td class="num">{{ self.num(row.hits) }}</td>
               </tr>
               {% endfor %}
             </tbody>
@@ -551,6 +563,7 @@
       {% endif %}
       {% endif %}
     </section>
+    {% endif %}
   </main>
 
   <footer class="app-footer">

@@ -6,18 +6,28 @@
   --border-strong: #9ea4b0;
   --text: #181a1f;
   --text-muted: #525763;
-  --human: #e04f00;
-  --human-fill: rgba(224, 79, 0, 0.12);
-  --ai: #2563eb;
-  --ai-fill: rgba(37, 99, 235, 0.11);
-  --bot: #64748b;
-  --ok: #15803d;
-  --ok-fill: rgba(21, 128, 61, 0.11);
-  --warn: #b45309;
-  --warn-fill: rgba(180, 83, 9, 0.11);
-  --err: #dc2626;
-  --err-fill: rgba(220, 38, 38, 0.11);
-  --bar-bg: rgba(224, 79, 0, 0.11);
+  --human: #c2410c;
+  --on-human: #ffffff;
+  --human-fill: rgba(194, 65, 12, 0.12);
+  --ai: #1d4ed8;
+  --ai-fill: rgba(29, 78, 216, 0.11);
+  --bot: #475569;
+  --ok: #166534;
+  --ok-fill: rgba(22, 101, 52, 0.11);
+  --warn: #92400e;
+  --warn-fill: rgba(146, 64, 14, 0.11);
+  --err: #b91c1c;
+  --err-fill: rgba(185, 28, 28, 0.11);
+  --bar-bg: rgba(194, 65, 12, 0.11);
+
+  /* Shared cross-surface token aliases */
+  --bg-canvas: var(--bg);
+  --bg-surface: var(--surface);
+  --bg-elevated: var(--surface-subtle);
+  --text-primary: var(--text);
+  --text-caption: var(--text-muted);
+  --accent: var(--human);
+  --live: var(--ok);
 
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -38,6 +48,7 @@
     --text: #e6e8eb;
     --text-muted: #8b919b;
     --human: #ff6a1a;
+  --on-human: #0f1115;
     --human-fill: rgba(255, 106, 26, 0.16);
     --ai: #5b9bff;
     --ai-fill: rgba(91, 155, 255, 0.14);
@@ -61,6 +72,7 @@
   --text: #e6e8eb;
   --text-muted: #8b919b;
   --human: #ff6a1a;
+  --on-human: #0f1115;
   --human-fill: rgba(255, 106, 26, 0.16);
   --ai: #5b9bff;
   --ai-fill: rgba(91, 155, 255, 0.14);
@@ -88,6 +100,24 @@ body {
   font-size: var(--text-body);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 8px;
+  z-index: 100;
+  padding: 8px 14px;
+  border-radius: 6px;
+  background: var(--human);
+  color: var(--on-human);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  left: 16px;
 }
 
 /* Sticky single-line top bar (unified Juice system) */
@@ -668,11 +698,11 @@ body {
 }
 
 tr.row-bot td {
-  opacity: 0.62;
+  color: var(--text-muted);
 }
 
 tr.row-bot:hover td {
-  opacity: 0.9;
+  color: var(--text);
 }
 
 tr.row-ai td:first-child {
@@ -915,13 +945,58 @@ th.num {
   outline-offset: 1px;
 }
 
+.login-error {
+  color: var(--err);
+  font-size: 13px;
+  margin: 0 0 14px;
+}
+
+.onboarding-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 24px 28px;
+  margin-bottom: 24px;
+}
+
+.onboarding-card h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.onboarding-card p {
+  margin: 0 0 14px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.onboarding-snippet {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+
+.onboarding-snippet code {
+  flex: 1;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  white-space: pre;
+}
+
 .btn-primary {
   margin-top: 4px;
   padding: 10px 14px;
   border-radius: 6px;
   border: 1px solid var(--human);
   background: var(--human);
-  color: #0f1115;
+  color: var(--on-human);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   font-weight: 600;

@@ -18,6 +18,7 @@
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
+  <a href="#main-content" class="skip-link">Skip to content</a>
   <header class="topbar">
     <div class="topbar-left">
       <a href="{{ self.url_self() }}" class="wordmark" aria-label="derecho home">derecho<span class="wordmark-slash">/</span></a>
@@ -66,33 +67,33 @@
     </div>
   </header>
 
-  <main class="wrap">
+  <main id="main-content" class="wrap">
     <section class="stage stage-compact" aria-label="Fleet summary">
       <div class="kpi-strip kpi-strip-flush">
         <div class="kpi">
           <div class="kpi-label">Pageviews {% if let Some(d) = pv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
-          <div class="kpi-val human">{{ total_pv }}</div>
+          <div class="kpi-val human">{{ self.num(total_pv) }}</div>
           <div class="kpi-sub">{{ sites_with_js }} of {{ total_sites }} sites with visits</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Visitors {% if let Some(d) = uv_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
-          <div class="kpi-val">{{ total_uv }}</div>
+          <div class="kpi-val">{{ self.num(total_uv) }}</div>
           <div class="kpi-sub">Browser-verified</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">AI referrals {% if let Some(d) = ai_ref_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
-          <div class="kpi-val ai">{{ total_ai_ref }}</div>
+          <div class="kpi-val ai">{{ self.num(total_ai_ref) }}</div>
           <div class="kpi-sub">From AI search</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">AI crawlers {% if let Some(d) = ai_crawl_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
-          <div class="kpi-val ai">{{ total_ai_crawl }}</div>
+          <div class="kpi-val ai">{{ self.num(total_ai_crawl) }}</div>
           <div class="kpi-sub">LLM bots &amp; fetchers</div>
         </div>
-        <div class="kpi" title="{{ total_unverified }} unverified browser-like requests, {{ total_automated }} automated requests">
-          <div class="kpi-label">Log requests {% if let Some(d) = req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
-          <div class="kpi-val">{{ total_requests }}</div>
-          <div class="kpi-sub">{{ total_unverified }} unverified · {{ total_automated }} automated</div>
+        <div class="kpi" title="{{ self.num(total_unverified) }} unverified browser-like requests, {{ self.num(total_automated) }} automated requests">
+          <div class="kpi-label">Requests {% if let Some(d) = req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-val">{{ self.num(total_requests) }}</div>
+          <div class="kpi-sub">{{ self.num(total_unverified) }} unverified · {{ self.num(total_automated) }} automated</div>
         </div>
       </div>
     </section>

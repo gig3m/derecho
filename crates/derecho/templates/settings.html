@@ -28,6 +28,7 @@
     --ink-body: #c4c8cf;
     --ink-muted: #8b919b;
     --accent-orange: #ff6a1a;
+    --on-accent: #0f1115;
     --accent-cobalt: #5b9bff;
     --status-emerald: #4ade80;
     --status-coral: #f87171;
@@ -36,6 +37,26 @@
     --radius-badge: 4px;
     --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg-page: #e8e9ec;
+      --bg-panel: #f4f4f6;
+      --bg-footer: #dfe1e6;
+      --bg-raised: #e8e9ec;
+      --bg-hover: #dfe1e6;
+      --border: #c7cbd3;
+      --border-hover: #9ea4b0;
+      --ink-primary: #181a1f;
+      --ink-body: #323741;
+      --ink-muted: #525763;
+      --accent-orange: #c2410c;
+    --on-accent: #ffffff;
+      --accent-cobalt: #1d4ed8;
+      --status-emerald: #166534;
+      --status-coral: #b91c1c;
+    }
   }
 
   :root[data-theme="light"] {
@@ -49,10 +70,11 @@
     --ink-primary: #181a1f;
     --ink-body: #323741;
     --ink-muted: #525763;
-    --accent-orange: #e04f00;
-    --accent-cobalt: #2563eb;
-    --status-emerald: #15803d;
-    --status-coral: #dc2626;
+    --accent-orange: #c2410c;
+    --on-accent: #ffffff;
+    --accent-cobalt: #1d4ed8;
+    --status-emerald: #166534;
+    --status-coral: #b91c1c;
   }
 
   * {
@@ -98,9 +120,28 @@
 
   button:focus-visible,
   select:focus-visible,
-  a:focus-visible {
-    outline: 2px solid var(--bg-hover);
+  a:focus-visible,
+  input:focus-visible {
+    outline: 2px solid var(--accent-orange);
     outline-offset: 2px;
+  }
+
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    z-index: 100;
+    padding: 8px 14px;
+    border-radius: 6px;
+    background: var(--accent-orange);
+    color: var(--on-accent);
+    font-size: 13px;
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .skip-link:focus {
+    left: 16px;
   }
 
   /* Top Navigation Bar */
@@ -151,6 +192,10 @@
   .site-select {
     appearance: none;
     -webkit-appearance: none;
+    max-width: min(220px, 42vw);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     background-color: var(--bg-raised);
     border: 1px solid var(--border);
     border-radius: var(--radius-control);
@@ -842,16 +887,15 @@
     text-decoration-color: var(--border-hover);
   }
 
-  /* Reveal Motion */
+  /* Reveal Motion (visible by default so sections work without JS) */
   .reveal {
-    opacity: 0;
-    transform: translateY(10px);
-    transition: opacity 400ms cubic-bezier(0.22, 1, 0.36, 1), transform 400ms cubic-bezier(0.22, 1, 0.36, 1);
+    opacity: 1;
+    transform: none;
   }
 
   .reveal.is-visible {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 
   /* Responsive */
@@ -913,6 +957,7 @@
 </style>
 </head>
 <body>
+  <a href="#main-content" class="skip-link">Skip to content</a>
 
   <!-- Top Navigation Bar -->
   <header class="topbar">
@@ -954,7 +999,7 @@
     </div>
   </header>
 
-  <main class="main">
+  <main id="main-content" class="main">
     <div class="page-header">
       <h1 class="page-title">Settings</h1>
     </div>

@@ -603,10 +603,26 @@
 
     // Axis labels
     ctx.fillStyle = mutedColor;
-    const first = fmtAxis(data[0].hour_ts);
+    let first = fmtAxis(data[0].hour_ts);
+    let last = data.length > 1 ? fmtAxis(data[data.length - 1].hour_ts) : "";
+    if (data.length > 1 && !isDailyAxis && first === last) {
+      const spanFmt =
+        typeof Intl !== "undefined" && Intl.DateTimeFormat
+          ? new Intl.DateTimeFormat(undefined, {
+              month: "short",
+              day: "numeric",
+              hour: "2-digit",
+              minute: "2-digit",
+              hour12: false,
+            })
+          : null;
+      if (spanFmt) {
+        first = spanFmt.format(new Date(data[0].hour_ts * 1000));
+        last = spanFmt.format(new Date(data[data.length - 1].hour_ts * 1000));
+      }
+    }
     ctx.fillText(first, pad.left, h - 6);
     if (data.length > 1) {
-      const last = fmtAxis(data[data.length - 1].hour_ts);
       const tw = ctx.measureText(last).width;
       ctx.fillText(last, w - pad.right - tw, h - 6);
     }
@@ -647,16 +663,11 @@
   window.addEventListener("resize", () => renderChart(-1));
 
   if (tooltip) {
-    canvas.addEventListener("mousemove", (e) => {
-      const rect = canvas.getBoundingClientRect();
-      const relX = e.clientX - rect.left;
-      const ratio =
-        data.length === 1
-          ? 0
-          : Math.max(0, Math.min(1, (relX - geometry.pad.left) / Math.max(1, geometry.cw)));
-      const idx = Math.round(ratio * (data.length - 1));
-      const pt = data[idx];
-      renderChart(idx);
+    let activeIdx = -1;
+    const showTooltipAt = (idx) => {
+      activeIdx = Math.max(0, Math.min(data.length - 1, idx));
+      const pt = data[activeIdx];
+      renderChart(activeIdx);
 
       const primaryLabel =
         canvas.dataset.primaryLabel ||
@@ -664,25 +675,62 @@
       if (canvas.dataset.single === "true") {
         tooltip.innerHTML =
           `<div class="tt-time">${fmtTooltip(pt.hour_ts)}</div>` +
-          `<div class="tt-row"><span>${primaryLabel}</span><strong>${pt.pageviews}</strong></div>`;
+          `<div class="tt-row"><span>${primaryLabel}</span><strong>${(pt.pageviews || 0).toLocaleString()}</strong></div>`;
       } else {
         tooltip.innerHTML =
           `<div class="tt-time">${fmtTooltip(pt.hour_ts)}</div>` +
-          `<div class="tt-row"><span>${primaryLabel}</span><strong>${pt.pageviews}</strong></div>` +
-          `<div class="tt-row"><span>AI crawlers</span><strong>${pt.ai_crawler_hits}</strong></div>` +
-          `<div class="tt-row"><span>Automated requests</span><strong>${pt.bot_hits}</strong></div>`;
+          `<div class="tt-row"><span>${primaryLabel}</span><strong>${(pt.pageviews || 0).toLocaleString()}</strong></div>` +
+          `<div class="tt-row"><span>AI crawlers</span><strong>${(pt.ai_crawler_hits || 0).toLocaleString()}</strong></div>` +
+          `<div class="tt-row"><span>Automated requests</span><strong>${(pt.bot_hits || 0).toLocaleString()}</strong></div>`;
       }
       tooltip.classList.add("visible");
 
-      const x = xFor(idx);
+      const x = xFor(activeIdx);
       const ttW = tooltip.offsetWidth || 180;
       const left = x + ttW + 20 > geometry.w ? Math.max(8, x - ttW - 14) : x + 14;
       tooltip.style.left = `${left}px`;
-    });
+    };
 
-    canvas.addEventListener("mouseleave", () => {
+    const hideTooltip = () => {
+      activeIdx = -1;
       tooltip.classList.remove("visible");
       renderChart(-1);
+    };
+
+    canvas.addEventListener("mousemove", (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const relX = e.clientX - rect.left;
+      const ratio =
+        data.length === 1
+          ? 0
+          : Math.max(0, Math.min(1, (relX - geometry.pad.left) / Math.max(1, geometry.cw)));
+      showTooltipAt(Math.round(ratio * (data.length - 1)));
+    });
+
+    canvas.addEventListener("mouseleave", hideTooltip);
+
+    canvas.addEventListener("focus", () => {
+      if (activeIdx < 0) showTooltipAt(data.length - 1);
+    });
+
+    canvas.addEventListener("blur", hideTooltip);
+
+    canvas.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        showTooltipAt(activeIdx <= 0 ? 0 : activeIdx - 1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        showTooltipAt(activeIdx < 0 ? 0 : Math.min(data.length - 1, activeIdx + 1));
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        showTooltipAt(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        showTooltipAt(data.length - 1);
+      } else if (e.key === "Escape") {
+        hideTooltip();
+      }
     });
   }
 })();
