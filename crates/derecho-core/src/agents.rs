@@ -615,6 +615,17 @@ pub fn address_feeds() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Return all unique lowercase `Signature-Agent` hostnames declared in the active catalog.
+/// Only these hosts are ever contacted for `/.well-known/http-message-signatures-directory`.
+pub fn catalog_signer_hosts() -> Vec<String> {
+    let Ok(guard) = ACTIVE_CATALOG.read() else {
+        return Vec::new();
+    };
+    let mut hosts: Vec<String> = guard.compiled.by_signer_host.keys().cloned().collect();
+    hosts.sort();
+    hosts
+}
+
 /// Return the configured `AddressPolicy` (`Strict` vs `Advisory`) for `bot_name`.
 pub fn address_policy(bot_name: &str) -> AddressPolicy {
     let key = bot_name.to_ascii_lowercase();

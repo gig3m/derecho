@@ -176,6 +176,38 @@ mod hex16 {
     }
 }
 
+/// Ephemeral Web Bot Auth signature evidence attached by collectors and discarded at the hub
+/// immediately after verification (never persisted to SQLite).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureEvidence {
+    pub signature: String,
+    pub signature_input: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_uri: Option<String>,
+}
+
+impl SignatureEvidence {
+    pub const MAX_BYTES: usize = 4096;
+
+    pub fn approx_bytes(&self) -> usize {
+        self.signature.len()
+            + self.signature_input.len()
+            + self.signature_agent.as_deref().map_or(0, str::len)
+            + self.authority.as_deref().map_or(0, str::len)
+            + self.method.as_deref().map_or(0, str::len)
+            + self.scheme.as_deref().map_or(0, str::len)
+            + self.target_uri.as_deref().map_or(0, str::len)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestEvent {
     pub site_id: String,
@@ -235,6 +267,9 @@ pub struct IngestEvent {
     pub address_check: Option<AddressCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_version: Option<String>,
+    /// Ephemeral Web Bot Auth evidence sent by collectors and discarded after hub verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_evidence: Option<SignatureEvidence>,
 }
 
 impl Default for IngestEvent {
@@ -271,6 +306,7 @@ impl Default for IngestEvent {
             ua_products: None,
             address_check: None,
             catalog_version: None,
+            signature_evidence: None,
         }
     }
 }

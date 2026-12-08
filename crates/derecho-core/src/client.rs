@@ -7,7 +7,11 @@ use crate::classify::{
 use crate::config::Config;
 use crate::geo::GeoIpResolver;
 use crate::hash::compute_visitor_hash;
-use crate::wire::{AddressCheck, ClassificationBasis, EventSource, IngestEvent, TrafficKind};
+use crate::webbotauth::{extract_agent_host, has_web_bot_auth_tag};
+use crate::wire::{
+    AddressCheck, ClassificationBasis, EventSource, IngestEvent, SignatureEvidence,
+    SignatureStatus, TrafficKind,
+};
 use ipnet::IpNet;
 use std::net::IpAddr;
 
@@ -98,6 +102,8 @@ pub struct RawHit<'a> {
     /// When `true` (server log tailer), drop human redirects/4xx and machine/probe paths while
     /// preserving human 5xx errors (for `5xx_spike` alerting) and all bot/AI-crawler requests.
     pub apply_log_human_filter: bool,
+    /// Optional ephemeral Web Bot Auth signature headers captured from the request/log line.
+    pub signature_evidence: Option<SignatureEvidence>,
 }
 
 /// Unified event-enrichment pipeline shared by log tailers, local agent beacons, and hub beacons.
@@ -201,6 +207,21 @@ pub fn enrich_hit(
         if p.is_empty() { None } else { Some(p) }
     };
 
+    let (mut signer, mut signature, mut signature_evidence) = (None, None, None);
+    if let Some(se) = hit.signature_evidence
+        && has_web_bot_auth_tag(&se.signature_input)
+    {
+        if se.approx_bytes() > SignatureEvidence::MAX_BYTES {
+            signer = se
+                .signature_agent
+                .as_deref()
+                .and_then(|sa| extract_agent_host(sa, None));
+            signature = Some(SignatureStatus::Unverified);
+        } else {
+            signature_evidence = Some(se);
+        }
+    }
+
     Some(IngestEvent {
         site_id: hit.site_id,
         ts: hit.ts,
@@ -228,12 +249,68 @@ pub fn enrich_hit(
         event_name: normalized_event,
         agent_id: class.agent_id,
         basis: Some(class.basis),
-        signer: None,
-        signature: None,
+        signer,
+        signature,
         ua_products,
         address_check,
         catalog_version: Some(catalog_version()),
+        signature_evidence,
     })
+}
+
+/// Attach Web Bot Auth signature evidence from HTTP headers on beacon/pixel endpoints.
+/// Enforces the 4 KB collector cap (marking over-cap payloads `Unverified` and omitting evidence).
+#[allow(clippy::too_many_arguments)]
+pub fn attach_signature_from_headers(
+    ev: &mut IngestEvent,
+    sig: Option<&str>,
+    sig_input: Option<&str>,
+    sig_agent: Option<&str>,
+    authority: Option<&str>,
+    method: Option<&str>,
+    scheme: Option<&str>,
+    target_uri: Option<&str>,
+) {
+    let Some(sig_input_str) = sig_input.map(str::trim).filter(|s| has_web_bot_auth_tag(s)) else {
+        return;
+    };
+    let Some(sig_str) = sig.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let se = SignatureEvidence {
+        signature: sig_str.to_string(),
+        signature_input: sig_input_str.to_string(),
+        signature_agent: sig_agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        authority: authority
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        method: method
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        scheme: scheme
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        target_uri: target_uri
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    };
+    if se.approx_bytes() > SignatureEvidence::MAX_BYTES {
+        ev.signer = se
+            .signature_agent
+            .as_deref()
+            .and_then(|sa| extract_agent_host(sa, None));
+        ev.signature = Some(SignatureStatus::Unverified);
+        ev.signature_evidence = None;
+    } else {
+        ev.signature_evidence = Some(se);
+    }
 }
 
 /// Shared pure builder for JS/pixel client beacons used by both the hub and local agent listener.
@@ -273,6 +350,7 @@ pub fn build_client_event(
             event_name,
             source,
             apply_log_human_filter: false,
+            signature_evidence: None,
         },
     )
 }

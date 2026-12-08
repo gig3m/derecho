@@ -5,9 +5,9 @@ pub fn print_snippet(target: &str) -> anyhow::Result<()> {
                 r#"# Option A (built-in combined format — zero root nginx.conf changes, works on Forge):
 access_log /var/log/nginx/site-access.log combined;
 
-# Option B (structured JSON format — add inside http {{ ... }} in /etc/nginx/nginx.conf):
+# Option B (structured JSON format — add inside http {{ ... }} in /etc/nginx/nginx.conf; captures Web Bot Auth signature headers):
 log_format derecho_json escape=json
-  '{{"ts":$msec,"host":"$host","method":"$request_method","uri":"$request_uri","status":$status,"bytes":$body_bytes_sent,"ip":"$remote_addr","ua":"$http_user_agent","referer":"$http_referer"}}';
+  '{{"ts":$msec,"host":"$host","scheme":"$scheme","method":"$request_method","uri":"$request_uri","status":$status,"bytes":$body_bytes_sent,"ip":"$remote_addr","ua":"$http_user_agent","referer":"$http_referer","sig":"$http_signature","sig_input":"$http_signature_input","sig_agent":"$http_signature_agent"}}';
 # Inside server {{ ... }}:
 access_log /var/log/nginx/derecho-access.json derecho_json;
 

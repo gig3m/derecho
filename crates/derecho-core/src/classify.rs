@@ -1,7 +1,8 @@
 use crate::agents::{
     AddressPolicy, catalog_version, classify_ua_match, classify_ua_products, lookup_agent,
 };
-use crate::wire::{AddressCheck, ClassificationBasis, IngestEvent, TrafficKind};
+use crate::webbotauth::{VerificationOutcome, current_signer_key_set, verify_web_bot_auth};
+use crate::wire::{AddressCheck, ClassificationBasis, IngestEvent, SignatureStatus, TrafficKind};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +195,49 @@ pub fn apply_hub_authority(ev: &mut IngestEvent) {
 
     let hub_ver = catalog_version();
 
-    // Already verified by signature (Phase 3) — preserve rung 1.
+    // Always consume and discard ephemeral signature evidence at the hub/Cloud ingest.
+    let sig_evidence = ev.signature_evidence.take();
+    let mut unverified_sig_host: Option<Option<String>> = None;
+
+    if let Some(se) = sig_evidence {
+        let key_set = current_signer_key_set();
+        match verify_web_bot_auth(&se, ev.ts, &key_set) {
+            VerificationOutcome::Verified {
+                signer_host,
+                agent_id,
+                agent_name,
+            } => {
+                // Rung 1: verified signature outranks UA and datacenter rules.
+                ev.traffic_kind = TrafficKind::AiCrawler;
+                ev.agent_id = Some(agent_id);
+                ev.bot_name = Some(agent_name);
+                ev.bot_verified = Some(true);
+                ev.ai_referral = None;
+                ev.basis = Some(ClassificationBasis::Signed);
+                ev.signer = Some(signer_host);
+                ev.signature = Some(SignatureStatus::Verified);
+                ev.catalog_version = Some(hub_ver);
+                return;
+            }
+            VerificationOutcome::Invalid { signer_host, .. } => {
+                // Invalid signature attributes nothing; record status and continue from rung 2.
+                ev.signer = signer_host;
+                ev.signature = Some(SignatureStatus::Invalid);
+            }
+            VerificationOutcome::Unverified { signer_host, .. } => {
+                ev.signer = signer_host.clone();
+                ev.signature = Some(SignatureStatus::Unverified);
+                unverified_sig_host = Some(signer_host);
+            }
+        }
+    } else if ev.signature == Some(SignatureStatus::Unverified)
+        && ev.basis != Some(ClassificationBasis::Signed)
+    {
+        // Collector hit the 4 KB cap and pre-marked the signature Unverified.
+        unverified_sig_host = Some(ev.signer.clone());
+    }
+
+    // Already verified by signature — preserve rung 1.
     if ev.basis == Some(ClassificationBasis::Signed) {
         if ev.catalog_version.is_none() {
             ev.catalog_version = Some(hub_ver);
@@ -203,12 +246,22 @@ pub fn apply_hub_authority(ev: &mut IngestEvent) {
     }
 
     let same_catalog = ev.catalog_version.as_deref() == Some(hub_ver.as_str());
-    if same_catalog && ev.basis.is_some() {
+    if same_catalog && ev.basis.is_some() && unverified_sig_host.is_none() {
         return;
     }
 
-    // Re-evaluate `ua_products` against the hub's active catalog when present.
-    if let Some(ref products) = ev.ua_products
+    let mut matched_catalog = matches!(
+        ev.basis,
+        Some(
+            ClassificationBasis::AddressVerified
+                | ClassificationBasis::Impersonated
+                | ClassificationBasis::Declared
+        )
+    );
+
+    // Re-evaluate `ua_products` against the hub's active catalog when present (rungs 2-4).
+    if (!same_catalog || ev.basis.is_none())
+        && let Some(ref products) = ev.ua_products
         && let Some(m) = classify_ua_products(products)
     {
         let canonical_existing = ev
@@ -300,6 +353,7 @@ pub fn apply_hub_authority(ev: &mut IngestEvent) {
                         ev.basis = Some(ClassificationBasis::Declared);
                     }
                 }
+                matched_catalog = true;
             }
             TrafficKind::Bot => {
                 if ev
@@ -314,11 +368,24 @@ pub fn apply_hub_authority(ev: &mut IngestEvent) {
                     .is_some_and(|b| b.starts_with("Impersonating "))
                 {
                     ev.basis = Some(ClassificationBasis::Impersonated);
+                    matched_catalog = true;
                 } else {
                     ev.basis = Some(ClassificationBasis::Pattern);
                 }
             }
         }
+    }
+
+    // Rung 5: unverified Web Bot Auth signature (not matched by rungs 2-4) -> Junk, never a person.
+    if !matched_catalog && let Some(host_opt) = unverified_sig_host {
+        ev.traffic_kind = TrafficKind::Bot;
+        ev.agent_id = None;
+        ev.ai_referral = None;
+        ev.basis = Some(ClassificationBasis::UnverifiedSignature);
+        ev.bot_name = Some(match host_opt {
+            Some(h) => format!("Unrecognised signed agent ({h})"),
+            None => "Unrecognised signed agent".to_string(),
+        });
     }
 
     ev.catalog_version = Some(hub_ver);

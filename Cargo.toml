@@ -16,8 +16,10 @@ anyhow = "1"
 argon2 = "0.5"
 askama = "0.12"
 axum = "0.8"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", default-features = false }
 hex = "0.4"
 maxminddb = { version = "0.24", features = ["mmap"] }
 mime_guess = "2"

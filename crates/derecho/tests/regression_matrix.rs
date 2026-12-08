@@ -509,6 +509,7 @@ async fn regression_5_human_5xx_visibility_and_out_of_order_sessions() {
                 event_name: None,
                 source: derecho_core::wire::EventSource::Js,
                 apply_log_human_filter: false,
+                signature_evidence: None,
             },
         )
         .unwrap();
@@ -537,6 +538,7 @@ async fn regression_5_human_5xx_visibility_and_out_of_order_sessions() {
                 event_name: None,
                 source: derecho_core::wire::EventSource::Server,
                 apply_log_human_filter: true,
+                signature_evidence: None,
             },
         )
         .expect("human 500 must pass through for 5xx alerting");

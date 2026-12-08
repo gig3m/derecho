@@ -45,10 +45,22 @@ impl SlidingDeduplicator {
     /// Push a normalized event. Returns `Some(event)` if ready to commit immediately,
     /// or `None` if held in the sliding window awaiting a potential counterpart.
     pub fn push(&mut self, ev: IngestEvent, now_ts: i64) -> Option<IngestEvent> {
-        // Non-human traffic, custom events, pixel hits, already-hybrid hits, or disabled window
-        // bypass deduplication and commit immediately.
+        // Browser-like page reads (`Signed`, `UnverifiedSignature`, `Network`, or `None`/Human)
+        // enter the sliding window so signing browser agents merge log + beacon hits instead of
+        // double-counting. Declared bots (rungs 2-4), pattern bots, custom events, pixel hits,
+        // already-hybrid hits, or error/redirect server hits bypass deduplication.
+        let merge_eligible = match ev.basis {
+            Some(
+                ClassificationBasis::Signed
+                | ClassificationBasis::UnverifiedSignature
+                | ClassificationBasis::Network
+                | ClassificationBasis::None,
+            ) => true,
+            Some(_) => false,
+            None => ev.traffic_kind == TrafficKind::Human,
+        };
         if self.window_secs == 0
-            || ev.traffic_kind != TrafficKind::Human
+            || !merge_eligible
             || ev.event_name.is_some()
             || ev.status >= 500
             || (matches!(ev.source, EventSource::Server)
@@ -128,11 +140,79 @@ impl SlidingDeduplicator {
     }
 }
 
+fn ladder_rank(basis: Option<ClassificationBasis>, kind: TrafficKind) -> u8 {
+    match basis {
+        Some(ClassificationBasis::Signed) => 1,
+        Some(ClassificationBasis::AddressVerified) => 2,
+        Some(ClassificationBasis::Impersonated) => 3,
+        Some(ClassificationBasis::Declared) => 4,
+        Some(ClassificationBasis::UnverifiedSignature) => 5,
+        Some(ClassificationBasis::Network) => 6,
+        Some(ClassificationBasis::Pattern) => 7,
+        Some(ClassificationBasis::None) => 8,
+        None => match kind {
+            TrafficKind::AiCrawler => 4,
+            TrafficKind::Bot => 7,
+            TrafficKind::Human => 8,
+        },
+    }
+}
+
 fn merge_events(a: IngestEvent, b: IngestEvent) -> IngestEvent {
     let (srv, js) = match (a.source, b.source) {
         (EventSource::Server, EventSource::Js) => (a, b),
         (EventSource::Js, EventSource::Server) => (b, a),
         _ => (a, b),
+    };
+
+    // The merged event takes the verdict from the higher rung of the classification ladder
+    // (lower rank number wins: Signed > UnverifiedSignature > Network > None).
+    let srv_rank = ladder_rank(srv.basis, srv.traffic_kind);
+    let js_rank = ladder_rank(js.basis, js.traffic_kind);
+    let srv_wins = srv_rank <= js_rank;
+
+    let (
+        traffic_kind,
+        agent_id,
+        bot_name,
+        bot_verified,
+        basis,
+        signer,
+        signature,
+        address_check,
+        ai_referral,
+    ) = if srv_wins {
+        (
+            srv.traffic_kind,
+            srv.agent_id,
+            srv.bot_name,
+            srv.bot_verified,
+            srv.basis.or(Some(ClassificationBasis::None)),
+            srv.signer.or(js.signer),
+            srv.signature.or(js.signature),
+            srv.address_check.or(js.address_check),
+            if srv.traffic_kind == TrafficKind::Human {
+                srv.ai_referral.or(js.ai_referral)
+            } else {
+                None
+            },
+        )
+    } else {
+        (
+            js.traffic_kind,
+            js.agent_id,
+            js.bot_name,
+            js.bot_verified,
+            js.basis.or(Some(ClassificationBasis::None)),
+            js.signer.or(srv.signer),
+            js.signature.or(srv.signature),
+            js.address_check.or(srv.address_check),
+            if js.traffic_kind == TrafficKind::Human {
+                srv.ai_referral.or(js.ai_referral)
+            } else {
+                None
+            },
+        )
     };
 
     IngestEvent {
@@ -143,10 +223,10 @@ fn merge_events(a: IngestEvent, b: IngestEvent) -> IngestEvent {
         status: srv.status,
         bytes: srv.bytes,
         referrer_host: srv.referrer_host.or(js.referrer_host),
-        traffic_kind: TrafficKind::Human,
-        bot_name: None,
-        bot_verified: None,
-        ai_referral: srv.ai_referral.or(js.ai_referral),
+        traffic_kind,
+        bot_name,
+        bot_verified,
+        ai_referral,
         country: srv.country.or(js.country),
         region: srv.region.or(js.region),
         city: srv.city.or(js.city),
@@ -160,13 +240,14 @@ fn merge_events(a: IngestEvent, b: IngestEvent) -> IngestEvent {
         viewport: js.viewport.or(srv.viewport),
         source: EventSource::Hybrid,
         event_name: None,
-        agent_id: srv.agent_id.or(js.agent_id),
-        basis: srv.basis.or(js.basis).or(Some(ClassificationBasis::None)),
-        signer: srv.signer.or(js.signer),
-        signature: srv.signature.or(js.signature),
+        agent_id,
+        basis,
+        signer,
+        signature,
         ua_products: srv.ua_products.or(js.ua_products),
-        address_check: srv.address_check.or(js.address_check),
+        address_check,
         catalog_version: srv.catalog_version.or(js.catalog_version),
+        signature_evidence: None,
     }
 }
 

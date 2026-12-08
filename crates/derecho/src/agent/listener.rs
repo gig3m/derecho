@@ -213,7 +213,7 @@ fn enqueue_local_beacon(
         .unwrap_or_default();
 
     let geo_guard = state.geo.load();
-    let Some(ev) = build_client_event(
+    let Some(mut ev) = build_client_event(
         &cfg,
         geo_guard.as_deref(),
         &salt,
@@ -231,6 +231,29 @@ fn enqueue_local_beacon(
     ) else {
         return StatusCode::ACCEPTED.into_response();
     };
+    let req_method = if source == EventSource::Pixel {
+        "GET"
+    } else {
+        "POST"
+    };
+    let req_scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("https");
+    derecho_core::client::attach_signature_from_headers(
+        &mut ev,
+        headers.get("signature").and_then(|v| v.to_str().ok()),
+        headers.get("signature-input").and_then(|v| v.to_str().ok()),
+        headers.get("signature-agent").and_then(|v| v.to_str().ok()),
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+        Some(req_method),
+        Some(req_scheme),
+        Some(if source == EventSource::Pixel {
+            "/t.gif"
+        } else {
+            "/_d"
+        }),
+    );
 
     match state.tx.try_send(ev) {
         Ok(()) => StatusCode::ACCEPTED.into_response(),

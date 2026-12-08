@@ -1,4 +1,6 @@
 use crate::config::LogFormat;
+use crate::webbotauth::has_web_bot_auth_tag;
+use crate::wire::SignatureEvidence;
 use chrono::DateTime;
 use serde_json::Value;
 
@@ -14,6 +16,7 @@ pub struct ParsedLogHit {
     pub user_agent: String,
     pub referer: Option<String>,
     pub is_non_document_fetch: bool,
+    pub signature_evidence: Option<SignatureEvidence>,
 }
 
 const STATIC_EXTENSIONS: &[&str] = &[
@@ -155,6 +158,21 @@ pub fn parse_caddy_json(line: &str) -> Option<ParsedLogHit> {
         || purpose.contains("prerender")
         || is_next_prefetch;
 
+    let scheme = if req.get("tls").is_some_and(|t| !t.is_null()) {
+        "https"
+    } else {
+        "http"
+    };
+    let signature_evidence = extract_log_signature_evidence(
+        first_header(headers, "Signature"),
+        first_header(headers, "Signature-Input"),
+        first_header(headers, "Signature-Agent"),
+        &host,
+        &method,
+        scheme,
+        &uri,
+    );
+
     Some(ParsedLogHit {
         ts,
         host,
@@ -166,6 +184,7 @@ pub fn parse_caddy_json(line: &str) -> Option<ParsedLogHit> {
         user_agent,
         referer,
         is_non_document_fetch,
+        signature_evidence,
     })
 }
 
@@ -244,6 +263,30 @@ pub fn parse_nginx_json(line: &str) -> Option<ParsedLogHit> {
         .filter(|r| !r.is_empty() && *r != "-")
         .map(str::to_string);
 
+    let json_opt_str = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(s) = v
+                .get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "-")
+            {
+                return Some(s.to_string());
+            }
+        }
+        None
+    };
+    let scheme = json_opt_str(&["scheme"]).unwrap_or_else(|| "https".to_string());
+    let signature_evidence = extract_log_signature_evidence(
+        json_opt_str(&["sig", "http_signature", "signature"]),
+        json_opt_str(&["sig_input", "http_signature_input", "signature_input"]),
+        json_opt_str(&["sig_agent", "http_signature_agent", "signature_agent"]),
+        &host,
+        &method,
+        &scheme,
+        &uri,
+    );
+
     Some(ParsedLogHit {
         ts,
         host,
@@ -255,6 +298,7 @@ pub fn parse_nginx_json(line: &str) -> Option<ParsedLogHit> {
         user_agent,
         referer,
         is_non_document_fetch: false,
+        signature_evidence,
     })
 }
 
@@ -302,6 +346,29 @@ pub fn parse_nginx_combined(line: &str) -> Option<ParsedLogHit> {
         user_agent,
         referer,
         is_non_document_fetch: false,
+        signature_evidence: None,
+    })
+}
+
+fn extract_log_signature_evidence(
+    sig: Option<String>,
+    sig_input: Option<String>,
+    sig_agent: Option<String>,
+    host: &str,
+    method: &str,
+    scheme: &str,
+    uri: &str,
+) -> Option<SignatureEvidence> {
+    let signature_input = sig_input.filter(|s| has_web_bot_auth_tag(s))?;
+    let signature = sig.filter(|s| !s.trim().is_empty())?;
+    Some(SignatureEvidence {
+        signature,
+        signature_input,
+        signature_agent: sig_agent,
+        authority: (!host.is_empty()).then(|| host.to_string()),
+        method: (!method.is_empty()).then(|| method.to_string()),
+        scheme: (!scheme.is_empty()).then(|| scheme.to_string()),
+        target_uri: (!uri.is_empty()).then(|| uri.to_string()),
     })
 }
 
@@ -420,6 +487,7 @@ mod tests {
             user_agent: "Mozilla/5.0".into(),
             referer: None,
             is_non_document_fetch: false,
+            signature_evidence: None,
         };
         assert!(is_noise_hit(&hit, "/assets/app.js", &[]));
         assert!(is_human_noise_path("/robots.txt"));

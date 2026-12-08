@@ -383,6 +383,41 @@ export function extractUaProducts(ua) {
   return out;
 }
 
+export function extractSignatureEvidence(request) {
+  const sigInput = request.headers.get("Signature-Input")?.trim();
+  if (!sigInput || !sigInput.toLowerCase().includes('tag="web-bot-auth"')) return {};
+  const sig = request.headers.get("Signature")?.trim();
+  if (!sig) return {};
+  const sigAgent = request.headers.get("Signature-Agent")?.trim() || undefined;
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return {};
+  }
+  const ev = {
+    signature: sig,
+    signature_input: sigInput,
+    signature_agent: sigAgent,
+    authority: url.host || undefined,
+    method: request.method || undefined,
+    scheme: url.protocol ? url.protocol.replace(/:$/, "") : undefined,
+    target_uri: `${url.pathname}${url.search}` || undefined,
+  };
+  const approxBytes =
+    ev.signature.length +
+    ev.signature_input.length +
+    (ev.signature_agent?.length || 0) +
+    (ev.authority?.length || 0) +
+    (ev.method?.length || 0) +
+    (ev.scheme?.length || 0) +
+    (ev.target_uri?.length || 0);
+  if (approxBytes > 4096) {
+    return { signature: "unverified" };
+  }
+  return { signature_evidence: ev };
+}
+
 export function shouldTrackEdgePath(method, pathname) {
   if (method !== "GET" && method !== "HEAD") return false;
   if (pathname.startsWith("/.well-known/") || pathname === "/_d.js" || pathname === "/_d") {
@@ -532,6 +567,7 @@ export function createEdgeBridge(opts) {
               const p = extractUaProducts(ua);
               return p.length ? p : undefined;
             })(),
+            ...extractSignatureEvidence(request),
           });
         } catch {
           // Never fail visitor responses due to analytics delivery
@@ -590,6 +626,7 @@ export function createEdgeBridge(opts) {
             const p = extractUaProducts(ua);
             return p.length ? p : undefined;
           })(),
+          ...extractSignatureEvidence(request),
         });
       } catch {
         // Never fail visitor responses due to analytics delivery

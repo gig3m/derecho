@@ -5,7 +5,12 @@ use crate::storage::migrations::apply_migrations;
 use crate::wire::{ClassificationBasis, EventSource, IngestEvent, TrafficKind};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+/// Maximum distinct unrecognised signed agent hostnames tracked per site per hour
+/// in `stats_bots_hourly` before folding overflow into `"Unrecognised signed agent (other)"`.
+pub const MAX_UNRECOGNISED_SIGNERS_PER_SITE_HOUR: usize = 64;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -390,6 +395,30 @@ fn flush_batch(conn: &mut Connection, buf: &mut Vec<IngestEvent>, max_retry_buf:
 
 fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    let mut unrecognised_signers: HashMap<(String, i64), HashSet<String>> = HashMap::new();
+    // Pre-seed distinct unrecognised signer counts for any (site_id, hour_ts) present in this batch
+    // that contains an UnverifiedSignature event so the per-site-per-hour cap holds across batches.
+    for ev in events {
+        if ev.basis == Some(ClassificationBasis::UnverifiedSignature) {
+            let hour_ts = ev.ts - ev.ts.rem_euclid(3600);
+            let key = (ev.site_id.clone(), hour_ts);
+            if let std::collections::hash_map::Entry::Vacant(e) = unrecognised_signers.entry(key) {
+                let mut existing = HashSet::new();
+                let mut stmt = tx.prepare_cached(
+                    "SELECT bot_name FROM stats_bots_hourly
+                     WHERE site_id = ?1 AND hour_ts = ?2
+                       AND bot_name LIKE 'Unrecognised signed agent (%'
+                       AND bot_name != 'Unrecognised signed agent (other)'",
+                )?;
+                let rows =
+                    stmt.query_map(params![ev.site_id, hour_ts], |r| r.get::<_, String>(0))?;
+                for name in rows.flatten() {
+                    existing.insert(name);
+                }
+                e.insert(existing);
+            }
+        }
+    }
     {
         let mut raw_stmt = tx.prepare_cached(
             "INSERT INTO raw_events (
@@ -736,11 +765,23 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                     ])?;
                 }
                 TrafficKind::Bot => {
-                    bot_stmt.execute(params![
-                        ev.site_id,
-                        hour_ts,
-                        ev.bot_name.as_deref().unwrap_or("UnknownBot"),
-                    ])?;
+                    let mut bot_label = ev.bot_name.as_deref().unwrap_or("UnknownBot").to_string();
+                    if ev.basis == Some(ClassificationBasis::UnverifiedSignature)
+                        && bot_label.starts_with("Unrecognised signed agent (")
+                        && bot_label != "Unrecognised signed agent (other)"
+                    {
+                        let seen = unrecognised_signers
+                            .entry((ev.site_id.clone(), hour_ts))
+                            .or_default();
+                        if !seen.contains(&bot_label) {
+                            if seen.len() >= MAX_UNRECOGNISED_SIGNERS_PER_SITE_HOUR {
+                                bot_label = "Unrecognised signed agent (other)".to_string();
+                            } else {
+                                seen.insert(bot_label.clone());
+                            }
+                        }
+                    }
+                    bot_stmt.execute(params![ev.site_id, hour_ts, bot_label])?;
                 }
             }
         }

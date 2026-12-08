@@ -80,6 +80,28 @@ fn sanitize_batch_event(ev: &mut derecho_core::wire::IngestEvent) {
     if let Some(ref mut s) = ev.utm_campaign {
         truncate_str(s, MAX_FIELD_BYTES);
     }
+    if let Some(ref mut s) = ev.agent_id {
+        truncate_str(s, 64);
+    }
+    if let Some(ref mut s) = ev.signer {
+        ev.signer = derecho_core::agents::normalize_signer_host(s);
+    }
+    if let Some(ref mut s) = ev.catalog_version {
+        truncate_str(s, 64);
+    }
+    if let Some(products) = ev.ua_products.take() {
+        ev.ua_products = derecho_core::classify::sanitize_ua_products(products);
+    }
+    if let Some(ref se) = ev.signature_evidence
+        && se.approx_bytes() > derecho_core::wire::SignatureEvidence::MAX_BYTES
+    {
+        ev.signer = se
+            .signature_agent
+            .as_deref()
+            .and_then(|sa| derecho_core::webbotauth::extract_agent_host(sa, None));
+        ev.signature = Some(derecho_core::wire::SignatureStatus::Unverified);
+        ev.signature_evidence = None;
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -604,7 +626,7 @@ fn enqueue_client_hit(
         .map(|s| s.ignore_paths.clone())
         .unwrap_or_default();
     let geo_guard = state.geo.load();
-    let Some(ev) = build_client_event(
+    let Some(mut ev) = build_client_event(
         &state.config,
         geo_guard.as_deref(),
         &salt,
@@ -622,6 +644,29 @@ fn enqueue_client_hit(
     ) else {
         return StatusCode::ACCEPTED.into_response();
     };
+    let req_method = if source == EventSource::Pixel {
+        "GET"
+    } else {
+        "POST"
+    };
+    let req_scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("https");
+    derecho_core::client::attach_signature_from_headers(
+        &mut ev,
+        headers.get("signature").and_then(|v| v.to_str().ok()),
+        headers.get("signature-input").and_then(|v| v.to_str().ok()),
+        headers.get("signature-agent").and_then(|v| v.to_str().ok()),
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+        Some(req_method),
+        Some(req_scheme),
+        Some(if source == EventSource::Pixel {
+            "/t.gif"
+        } else {
+            "/d"
+        }),
+    );
 
     if ev.traffic_kind == TrafficKind::Human
         && ev.source == EventSource::Js

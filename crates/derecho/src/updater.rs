@@ -1,10 +1,15 @@
 use crate::cli::upgrade::{DEFAULT_DL_BASE, MINISIGN_PUBLIC_KEY, verify_minisign_catalog};
 use chrono::{Datelike, NaiveDate, Utc};
 use derecho_core::agents::{
-    AgentCatalog, address_feeds, catalog_version, replace_feed_catalog, version_is_newer,
+    AgentCatalog, address_feeds, catalog_signer_hosts, catalog_version, replace_feed_catalog,
+    version_is_newer,
 };
 use derecho_core::botip::update_dynamic_bot_ips;
 use derecho_core::geo::{GeoIpHolder, GeoIpResolver};
+use derecho_core::webbotauth::{
+    SignerKeySet, current_signer_key_set, parse_jwk_directory, replace_signer_key_set,
+    update_host_signer_keys,
+};
 use flate2::read::GzDecoder;
 use rand::Rng;
 use reqwest::Client;
@@ -19,6 +24,7 @@ const GEOIP_STAMP_FILE: &str = ".dbip-version";
 const MAX_MMDB_DECOMPRESSED_BYTES: u64 = 250 * 1024 * 1024;
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const MAX_SIG_BYTES: usize = 4096;
+const MAX_JWK_DIR_BYTES: usize = 256 * 1024;
 const DAILY_INTERVAL: Duration = Duration::from_secs(86_400);
 
 pub fn default_catalog_url() -> String {
@@ -341,14 +347,96 @@ pub async fn refresh_ai_crawler_ips() -> anyhow::Result<usize> {
     Ok(count)
 }
 
-/// Spawn a daily background loop that refreshes the signed agent catalog feed (when enabled)
-/// and official AI crawler IP feeds on the hub.
+/// Load previously persisted signer key directories from disk on startup (no-op if absent).
+pub fn load_cached_signer_keys(cache_path: &Path) -> Option<usize> {
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let set: SignerKeySet = serde_json::from_str(&raw).ok()?;
+    let total: usize = set.by_host.values().map(Vec::len).sum();
+    if total == 0 {
+        return None;
+    }
+    replace_signer_key_set(set);
+    Some(total)
+}
+
+/// Fetch `/.well-known/http-message-signatures-directory` over HTTPS (no redirects, bounded size)
+/// ONLY for signer hostnames declared in the active agent catalog. Keeps previous keys on failure
+/// and persists the last good key set to `cache_path` across restarts.
+pub async fn refresh_signer_key_directories(cache_path: Option<&Path>) -> anyhow::Result<usize> {
+    let hosts = catalog_signer_hosts();
+    if hosts.is_empty() {
+        return Ok(0);
+    }
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("derecho/{}", env!("CARGO_PKG_VERSION")))
+        .build()?;
+
+    let now = Utc::now().timestamp();
+    let mut updated_total = 0usize;
+    for host in &hosts {
+        let url = format!("https://{host}/.well-known/http-message-signatures-directory");
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                match read_bounded_bytes(resp, MAX_JWK_DIR_BYTES, "signer JWK directory").await {
+                    Ok(bytes) => match std::str::from_utf8(&bytes)
+                        .map_err(|e| e.to_string())
+                        .and_then(parse_jwk_directory)
+                    {
+                        Ok(keys) if !keys.is_empty() => {
+                            updated_total += update_host_signer_keys(host, keys, now);
+                        }
+                        Ok(_) => {
+                            tracing::debug!(signer = %host, "signer JWK directory had no Ed25519 keys");
+                        }
+                        Err(e) => {
+                            tracing::debug!(signer = %host, error = %e, "failed parsing signer JWK directory");
+                        }
+                    },
+                    Err(e) => {
+                        tracing::debug!(signer = %host, error = %e, "signer JWK directory exceeded safety cap");
+                    }
+                }
+            }
+            Ok(resp) => {
+                tracing::debug!(signer = %host, status = %resp.status(), "signer JWK directory returned non-200");
+            }
+            Err(e) => {
+                tracing::debug!(signer = %host, error = %e, "failed fetching signer JWK directory");
+            }
+        }
+    }
+
+    if updated_total > 0
+        && let Some(path) = cache_path
+        && let Ok(json) = serde_json::to_vec(&current_signer_key_set())
+    {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    Ok(updated_total)
+}
+
+/// Spawn a daily background loop that refreshes the signed agent catalog feed (when enabled),
+/// Web Bot Auth key directories for catalog signers, and official AI crawler IP feeds on the hub.
 pub fn spawn_catalog_and_ip_refresher(
     auto_update_catalog: bool,
     catalog_url: Option<String>,
     cache_path: Option<PathBuf>,
 ) {
     let url = catalog_url.unwrap_or_else(default_catalog_url);
+    let keys_cache_path = cache_path
+        .as_ref()
+        .and_then(|p| p.parent().map(|dir| dir.join("signer-keys.json")));
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         loop {
@@ -358,6 +446,15 @@ pub fn spawn_catalog_and_ip_refresher(
                     Err(e) => {
                         tracing::debug!(error = %e, url = %url, "agent catalog refresh skipped; keeping active catalog")
                     }
+                }
+            }
+            match refresh_signer_key_directories(keys_cache_path.as_deref()).await {
+                Ok(n) if n > 0 => {
+                    tracing::info!(keys = n, "refreshed Web Bot Auth signer key directories")
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!(error = %e, "Web Bot Auth signer key refresh deferred")
                 }
             }
             match refresh_ai_crawler_ips().await {

@@ -854,4 +854,213 @@ mod tests {
                 && e.agent_id.as_deref() == Some("chatgpt-user")
         }));
     }
+
+    #[test]
+    fn signed_datacenter_browser_agent_counts_as_one_assistant_in_all_modes_and_asymmetric_hybrid()
+    {
+        use crate::webbotauth::{
+            SignerKey, SignerKeySet, ed25519_jwk_thumbprint, replace_signer_key_set,
+        };
+        use crate::wire::{ClassificationBasis, SignatureEvidence};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        struct KeyResetGuard;
+        impl Drop for KeyResetGuard {
+            fn drop(&mut self) {
+                replace_signer_key_set(SignerKeySet::default());
+            }
+        }
+        let _guard = KeyResetGuard;
+
+        let sk = SigningKey::from_bytes(&[21u8; 32]);
+        let x_b64 = B64_URL.encode(sk.verifying_key().to_bytes());
+        let thumbprint = ed25519_jwk_thumbprint(&x_b64);
+        let mut key_set = SignerKeySet::default();
+        key_set.insert_host_keys(
+            "chatgpt.com".into(),
+            vec![SignerKey {
+                thumbprint: thumbprint.clone(),
+                kid: None,
+                x_b64url: x_b64,
+            }],
+            1_765_000_000,
+        );
+        replace_signer_key_set(key_set);
+
+        let now = chrono::Utc::now().timestamp();
+        let make_sig = |ts: i64| -> SignatureEvidence {
+            let sig_agent = r#"sig1="https://chatgpt.com""#;
+            let raw_params = format!(
+                r#"("@authority" "signature-agent");created={};expires={};keyid="{}";alg="ed25519";tag="web-bot-auth""#,
+                ts - 5,
+                ts + 300,
+                thumbprint
+            );
+            let base = format!(
+                "\"@authority\": example.com\n\"signature-agent\": {sig_agent}\n\"@signature-params\": {raw_params}"
+            );
+            let sig = sk.sign(base.as_bytes());
+            SignatureEvidence {
+                signature: format!("sig1=:{}:", B64_STD.encode(sig.to_bytes())),
+                signature_input: format!("sig1={raw_params}"),
+                signature_agent: Some(sig_agent.into()),
+                authority: Some("example.com".into()),
+                method: Some("GET".into()),
+                scheme: Some("https".into()),
+                target_uri: Some("/pricing".into()),
+            }
+        };
+
+        let make_dc_event =
+            |site: &str, source: EventSource, vh: u8, signed: bool| -> IngestEvent {
+                IngestEvent {
+                    site_id: site.into(),
+                    ts: now,
+                    visitor_hash: [vh; 16],
+                    path: "/pricing".into(),
+                    status: 200,
+                    bytes: if source == EventSource::Server {
+                        2048
+                    } else {
+                        0
+                    },
+                    traffic_kind: TrafficKind::Bot,
+                    bot_name: Some("Datacenter:AWS".into()),
+                    basis: Some(ClassificationBasis::Network),
+                    asn: Some(16509),
+                    source,
+                    catalog_version: Some(crate::agents::catalog_version()),
+                    signature_evidence: signed.then(|| make_sig(now)),
+                    ..Default::default()
+                }
+            };
+
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(WriterConfig {
+            db_path: dir.path().join("signed_modes.db"),
+            flush_interval_ms: 50,
+            flush_batch_size: 100,
+            dedup_window_secs: 10,
+            retention_days: 90,
+            rollup_retention_days: None,
+        })
+        .unwrap();
+
+        // 1. Logs-only (signed)
+        // 2. Script-only (signed)
+        // 3. Hybrid (both signed)
+        // 4. Hybrid (page signed, beacon unsigned datacenter/human)
+        // 5. Hybrid (page unsigned datacenter/human, beacon signed)
+        assert!(store.writer().try_send_events(vec![
+            make_dc_event("logs-only", EventSource::Server, 1, true),
+            make_dc_event("script-only", EventSource::Js, 2, true),
+            make_dc_event("hybrid-both", EventSource::Server, 3, true),
+            make_dc_event("hybrid-both", EventSource::Js, 3, true),
+            make_dc_event("hybrid-page-only", EventSource::Server, 4, true),
+            make_dc_event("hybrid-page-only", EventSource::Js, 4, false),
+            make_dc_event("hybrid-beacon-only", EventSource::Server, 5, false),
+            make_dc_event("hybrid-beacon-only", EventSource::Js, 5, true),
+        ]));
+        store.writer().flush_blocking();
+
+        for site in [
+            "logs-only",
+            "script-only",
+            "hybrid-both",
+            "hybrid-page-only",
+            "hybrid-beacon-only",
+        ] {
+            let r = store
+                .query_report(site, now - 3600, now + 3600, 10)
+                .unwrap();
+            assert_eq!(
+                r.overview.ai_crawler_hits, 1,
+                "site {site} expected 1 assistant"
+            );
+            assert_eq!(r.overview.pageviews, 0, "site {site} expected 0 people");
+            assert_eq!(r.overview.bot_hits, 0, "site {site} expected 0 junk");
+            assert_eq!(r.ai_crawlers.len(), 1);
+            assert_eq!(r.ai_crawlers[0].bot_name, "ChatGPT-User");
+            assert_eq!(r.ai_crawlers[0].basis, ClassificationBasis::Signed);
+            assert_eq!(r.ai_crawlers[0].signed_hits, 1);
+            assert_eq!(r.ai_crawlers[0].role, crate::agents::AgentRole::Assistant);
+        }
+    }
+
+    #[test]
+    fn unrecognised_signed_agent_flood_stays_within_per_site_hour_cap() {
+        use crate::storage::writer::MAX_UNRECOGNISED_SIGNERS_PER_SITE_HOUR;
+        use crate::wire::SignatureEvidence;
+
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(WriterConfig {
+            db_path: dir.path().join("flood.db"),
+            flush_interval_ms: 50,
+            flush_batch_size: 200,
+            dedup_window_secs: 0,
+            retention_days: 90,
+            rollup_retention_days: None,
+        })
+        .unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let events: Vec<IngestEvent> = (0..100u32)
+            .map(|i| IngestEvent {
+                site_id: "s1".into(),
+                ts: now,
+                visitor_hash: [i as u8; 16],
+                path: "/".into(),
+                traffic_kind: TrafficKind::Human,
+                source: EventSource::Server,
+                signature_evidence: Some(SignatureEvidence {
+                    signature: "sig1=:AAAA:".into(),
+                    signature_input: format!(
+                        r#"sig1=("@authority");created={now};keyid="k";alg="ed25519";tag="web-bot-auth""#
+                    ),
+                    signature_agent: Some(format!(r#"sig1="https://bot-{i}.example""#)),
+                    authority: Some("example.com".into()),
+                    method: Some("GET".into()),
+                    scheme: Some("https".into()),
+                    target_uri: Some("/".into()),
+                }),
+                ..Default::default()
+            })
+            .collect();
+
+        assert!(store.writer().try_send_events(events));
+        store.writer().flush_blocking();
+
+        let report = store
+            .query_report("s1", now - 3600, now + 3600, 10)
+            .unwrap();
+        assert_eq!(report.overview.bot_hits, 100);
+        assert_eq!(report.overview.ai_crawler_hits, 0);
+        assert_eq!(report.overview.pageviews, 0);
+
+        let conn = store.read_conn().unwrap();
+        let distinct_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT bot_name) FROM stats_bots_hourly WHERE site_id = 's1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            distinct_rows as usize,
+            MAX_UNRECOGNISED_SIGNERS_PER_SITE_HOUR + 1
+        );
+        let overflow_hits: i64 = conn
+            .query_row(
+                "SELECT SUM(hits) FROM stats_bots_hourly WHERE site_id = 's1' AND bot_name = 'Unrecognised signed agent (other)'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            overflow_hits as usize,
+            100 - MAX_UNRECOGNISED_SIGNERS_PER_SITE_HOUR
+        );
+    }
 }

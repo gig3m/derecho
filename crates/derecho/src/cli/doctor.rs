@@ -104,7 +104,7 @@ pub async fn run_doctor(config_path: &Path, json_output: bool) -> anyhow::Result
         }
     }
 
-    // Check log sources in agent / standalone modes.
+    // Check log sources and Web Bot Auth signature header capture capability.
     for src in &cfg.agent.sources {
         let name = format!("log_source:{}", src.path.display());
         match std::fs::File::open(&src.path) {
@@ -122,7 +122,41 @@ pub async fn run_doctor(config_path: &Path, json_output: bool) -> anyhow::Result
                 detail: format!("cannot open: {e}"),
             }),
         }
+        let sig_detail = match src.format {
+            derecho_core::config::LogFormat::CaddyJson => {
+                "supported (Caddy JSON captures Signature, Signature-Input, Signature-Agent)"
+            }
+            derecho_core::config::LogFormat::NginxJson => {
+                "supported when nginx log_format includes sig/sig_input/sig_agent (see `derecho snippet nginx`)"
+            }
+            derecho_core::config::LogFormat::NginxCombined => {
+                "not available (nginx combined logs omit Signature headers; switch to nginx_json or Caddy JSON)"
+            }
+        };
+        checks.push(CheckItem {
+            name: format!("signature_capture:{}", src.default_site_id),
+            ok: true,
+            detail: sig_detail.to_string(),
+        });
     }
+
+    // Report active agent catalog version and Web Bot Auth signer key cache status.
+    let (cat_ver, cat_agents, _) = derecho_core::agents::catalog_stats();
+    checks.push(CheckItem {
+        name: "agent_catalog".into(),
+        ok: true,
+        detail: format!("version {cat_ver} ({cat_agents} agents)"),
+    });
+    let (signers, keys, key_ts) = derecho_core::webbotauth::signer_key_cache_stats();
+    let key_detail = match key_ts {
+        Some(ts) => format!("{signers} signer(s), {keys} key(s) cached (updated_ts={ts})"),
+        None => format!("{signers} signer(s), {keys} key(s) cached (no refresh yet)"),
+    };
+    checks.push(CheckItem {
+        name: "web_bot_auth_keys".into(),
+        ok: true,
+        detail: key_detail,
+    });
 
     // Check local spool & hub connectivity in agent mode.
     if cfg.mode == Mode::Agent {

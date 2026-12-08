@@ -179,6 +179,7 @@ fn read_lines_into(
                 event_name: None,
                 source: EventSource::Server,
                 apply_log_human_filter: true,
+                signature_evidence: hit.signature_evidence,
             },
         ) {
             events.push(ev);

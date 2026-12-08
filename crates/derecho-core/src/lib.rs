@@ -10,4 +10,5 @@ pub mod geo;
 pub mod hash;
 pub mod logparse;
 pub mod storage;
+pub mod webbotauth;
 pub mod wire;

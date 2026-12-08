@@ -517,10 +517,16 @@ async fn run_hub(cfg: Config, with_local_tailers: bool) -> anyhow::Result<()> {
     } else {
         None
     };
-    if let Some(ref cache_path) = catalog_cache_path
-        && let Some(ver) = derecho::updater::load_cached_catalog(cache_path)
-    {
-        tracing::info!(version = %ver, "loaded cached agent catalog");
+    if let Some(ref cache_path) = catalog_cache_path {
+        if let Some(ver) = derecho::updater::load_cached_catalog(cache_path) {
+            tracing::info!(version = %ver, "loaded cached agent catalog");
+        }
+        if let Some(dir) = cache_path.parent()
+            && let Some(keys) =
+                derecho::updater::load_cached_signer_keys(&dir.join("signer-keys.json"))
+        {
+            tracing::info!(keys, "loaded cached Web Bot Auth signer keys");
+        }
     }
     if !cfg.server.custom_agents.is_empty() {
         match derecho_core::agents::set_config_agents(cfg.server.custom_agents.clone()) {
