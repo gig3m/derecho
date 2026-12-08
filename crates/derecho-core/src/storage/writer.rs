@@ -12,6 +12,8 @@ use std::path::PathBuf;
 /// Maximum distinct unrecognised signed agent hostnames tracked per site per hour
 /// in `stats_bots_hourly` before folding overflow into `"Unrecognised signed agent (other)"`.
 pub const MAX_UNRECOGNISED_SIGNERS_PER_SITE_HOUR: usize = 64;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -52,6 +54,7 @@ pub struct WriterConfig {
 
 pub struct WriterHandle {
     tx: SyncSender<WriterMsg>,
+    retention: Arc<(AtomicU32, AtomicU32)>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -67,16 +70,37 @@ impl WriterHandle {
         apply_migrations(&conn)?;
         tighten_db_permissions(&cfg.db_path);
 
+        let retention = Arc::new((
+            AtomicU32::new(cfg.retention_days),
+            AtomicU32::new(cfg.rollup_retention_days.unwrap_or(0)),
+        ));
+        let loop_retention = Arc::clone(&retention);
+
         let (tx, rx) = mpsc::sync_channel::<WriterMsg>(256);
         let join = thread::Builder::new()
             .name("derecho-writer".to_string())
-            .spawn(move || run_writer_loop(conn, rx, cfg))
+            .spawn(move || run_writer_loop(conn, rx, cfg, loop_retention))
             .expect("failed to spawn derecho-writer thread");
 
         Ok(Self {
             tx,
+            retention,
             join: Some(join),
         })
+    }
+
+    /// Update retention settings in place on the single active writer without replacing it.
+    pub fn set_retention(&self, retention_days: u32, rollup_retention_days: Option<u32>) {
+        self.retention.0.store(retention_days, Ordering::Relaxed);
+        self.retention
+            .1
+            .store(rollup_retention_days.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn retention_days(&self) -> (u32, Option<u32>) {
+        let raw = self.retention.0.load(Ordering::Relaxed);
+        let rollup = self.retention.1.load(Ordering::Relaxed);
+        (raw, if rollup == 0 { None } else { Some(rollup) })
     }
 
     /// Non-blocking enqueue into the bounded ingestion channel.
@@ -158,7 +182,18 @@ impl Drop for WriterHandle {
     }
 }
 
-fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: WriterConfig) {
+fn current_retention(retention: &(AtomicU32, AtomicU32)) -> (u32, Option<u32>) {
+    let raw = retention.0.load(Ordering::Relaxed);
+    let rollup = retention.1.load(Ordering::Relaxed);
+    (raw, if rollup == 0 { None } else { Some(rollup) })
+}
+
+fn run_writer_loop(
+    mut conn: Connection,
+    rx: mpsc::Receiver<WriterMsg>,
+    cfg: WriterConfig,
+    retention: Arc<(AtomicU32, AtomicU32)>,
+) {
     let flush_interval = Duration::from_millis(cfg.flush_interval_ms.max(50));
     let mut dedup = SlidingDeduplicator::new(cfg.dedup_window_secs);
     let mut burst = BurstScannerDetector::default();
@@ -169,7 +204,8 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
     let max_retry_buf = (cfg.flush_batch_size * 10).max(10_000);
 
     // Initial prune on startup.
-    if let Err(e) = prune_old_raw_events(&conn, cfg.retention_days, cfg.rollup_retention_days) {
+    let (raw_days, rollup_days) = current_retention(&retention);
+    if let Err(e) = prune_old_raw_events(&conn, raw_days, rollup_days) {
         tracing::warn!(error = %e, "failed initial raw_events retention prune");
     }
 
@@ -210,9 +246,8 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
                     last_flush = Instant::now();
                 }
                 if last_prune.elapsed() >= Duration::from_secs(3600) {
-                    if let Err(e) =
-                        prune_old_raw_events(&conn, cfg.retention_days, cfg.rollup_retention_days)
-                    {
+                    let (raw_days, rollup_days) = current_retention(&retention);
+                    if let Err(e) = prune_old_raw_events(&conn, raw_days, rollup_days) {
                         tracing::warn!(error = %e, "failed periodic raw_events retention prune");
                     }
                     last_prune = Instant::now();
@@ -315,9 +350,8 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriterMsg>, cfg: Wri
                 last_flush = Instant::now();
 
                 if last_prune.elapsed() >= Duration::from_secs(3600) {
-                    if let Err(e) =
-                        prune_old_raw_events(&conn, cfg.retention_days, cfg.rollup_retention_days)
-                    {
+                    let (raw_days, rollup_days) = current_retention(&retention);
+                    if let Err(e) = prune_old_raw_events(&conn, raw_days, rollup_days) {
                         tracing::warn!(error = %e, "failed periodic raw_events retention prune");
                     }
                     last_prune = Instant::now();

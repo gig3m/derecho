@@ -233,10 +233,11 @@ assert.equal(shipped[3].events[0].city, "San Francisco");
 assert.equal(shipped[4].agent_id, "netlify-edge:mysite");
 assert.equal(shipped[4].events[0].bot_name, "ClaudeBot");
 
-// 4. Shared normalization parity with Rust derecho-core (#7)
+// 4. Shared normalization parity with Rust derecho-core (#7, #8)
 assert.equal(normalizePath("/pricing/"), "/pricing");
 assert.equal(normalizePath("/"), "/");
-assert.equal(normalizePath("/docs/index.html"), "/docs");
+assert.equal(normalizePath("/index.html"), "/index.html");
+assert.equal(normalizePath("/docs/index.html"), "/docs/index.html");
 assert.equal(parseUtms("?utm_campaign=hello%20world&utm_source=NewsLetter").utm_campaign, "hello%20world");
 assert.equal(canonicalizeIp("2001:0db8:0000:0000:0000:0000:0000:0001"), "2001:db8::1");
 assert.equal(canonicalizeIp("2001:DB8::1"), "2001:db8::1");
@@ -253,6 +254,7 @@ const refWaits = [];
 const prevFetch = globalThis.fetch;
 const refShipped = [];
 let failAttempts = 0;
+const retryBatchIds = [];
 const deliveryErrors = [];
 globalThis.fetch = async (url, init) => {
   if (String(url).includes("/ingest/v1/salt")) {
@@ -260,6 +262,7 @@ globalThis.fetch = async (url, init) => {
   }
   const body = JSON.parse(init.body);
   if (body.events[0].path === "/retry-test") {
+    retryBatchIds.push(body.batch_id);
     failAttempts++;
     if (failAttempts <= 2) return new Response("rate limited", { status: 429 });
   }
@@ -282,7 +285,7 @@ await bridge.handleBeaconPost(
   new Request("https://example.com/_d", {
     method: "POST",
     headers: { Origin: "https://example.com", "CF-Connecting-IP": "198.51.100.1", "User-Agent": "Chrome/131.0" },
-    body: JSON.stringify({ s: "mysite", p: "/pricing/?utm_campaign=hello%20world", r: "https://www.google.com/search?q=derecho" }),
+    body: JSON.stringify({ s: "mysite", p: "/pricing/?utm_campaign=hello%20world", r: "https://t.co/abc" }),
   }),
   { waitUntil: (p) => refWaits.push(p) }
 );
@@ -307,8 +310,12 @@ globalThis.fetch = prevFetch;
 
 assert.equal(refShipped[0].events[0].path, "/pricing");
 assert.equal(refShipped[0].events[0].utm_campaign, "hello%20world");
-assert.equal(refShipped[0].events[0].referrer_host, "google.com");
+assert.equal(refShipped[0].events[0].referrer_host, "x.com");
 assert.equal(failAttempts, 3, "429 should retry up to 2 times and succeed on 3rd attempt");
+assert.equal(retryBatchIds.length, 3);
+assert.ok(Number.isSafeInteger(retryBatchIds[0]) && retryBatchIds[0] > 0, "stable positive batch_id assigned");
+assert.equal(retryBatchIds[0], retryBatchIds[1], "retry 1 reuses identical batch_id");
+assert.equal(retryBatchIds[1], retryBatchIds[2], "retry 2 reuses identical batch_id");
 assert.equal(refShipped.length, 2, "normal + retried event delivered; 402 hard-fail not delivered");
 assert.equal(deliveryErrors.length, 1, "402 non-retryable failure reported to onDeliveryError");
 assert.equal(deliveryErrors[0].status, 402);

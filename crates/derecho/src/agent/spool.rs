@@ -98,6 +98,26 @@ impl LocalSpool {
         Ok(out)
     }
 
+    pub fn peek_batch_up_to(
+        &self,
+        max_id: i64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(i64, IngestEvent)>> {
+        let conn = self.conn.lock().expect("spool lock poisoned");
+        let mut stmt =
+            conn.prepare("SELECT id, payload FROM spool WHERE id <= ?1 ORDER BY id ASC LIMIT ?2")?;
+        let mut rows = stmt.query([max_id, limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let payload: String = row.get(1)?;
+            if let Ok(ev) = serde_json::from_str::<IngestEvent>(&payload) {
+                out.push((id, ev));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn ack_up_to(&self, max_id: i64) -> rusqlite::Result<usize> {
         let conn = self.conn.lock().expect("spool lock poisoned");
         conn.execute("DELETE FROM spool WHERE id <= ?1", [max_id])

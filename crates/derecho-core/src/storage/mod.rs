@@ -64,6 +64,15 @@ impl SqliteStore {
         &self.writer
     }
 
+    pub fn set_retention(&self, retention_days: u32, rollup_retention_days: Option<u32>) {
+        self.writer
+            .set_retention(retention_days, rollup_retention_days);
+    }
+
+    pub fn retention_days(&self) -> (u32, Option<u32>) {
+        self.writer.retention_days()
+    }
+
     pub fn read_conn(
         &self,
     ) -> Result<r2d2::PooledConnection<SqliteConnectionManager>, StorageError> {
@@ -1158,7 +1167,7 @@ mod tests {
         store.writer().flush_blocking();
 
         let before = store
-            .query_report("s1", now - 3600, now + 3600, 10)
+            .query_report("s1", now - 7200, now + 3600, 10)
             .unwrap();
         assert_eq!(before.overview.ai_crawler_hits, 0);
         assert_eq!(before.overview.bot_hits, 2);
@@ -1231,7 +1240,7 @@ mod tests {
         assert_eq!(real.affected_hours, 1);
 
         let after = store
-            .query_report("s1", now - 3600, now + 3600, 10)
+            .query_report("s1", now - 7200, now + 3600, 10)
             .unwrap();
         assert_eq!(after.overview.ai_crawler_hits, 2);
         assert_eq!(after.overview.bot_hits, 0);
@@ -1342,7 +1351,7 @@ mod tests {
         store.writer().flush_blocking();
 
         let before = store
-            .query_report("s1", now - 3600, now + 3600, 10)
+            .query_report("s1", now - 7200, now + 3600, 10)
             .unwrap();
         assert_eq!(before.overview.pageviews, 1);
         assert_eq!(before.sessions.visits, 1);
@@ -1377,7 +1386,7 @@ mod tests {
         assert_eq!(rep.changed, 1);
 
         let after = store
-            .query_report("s1", now - 3600, now + 3600, 10)
+            .query_report("s1", now - 7200, now + 3600, 10)
             .unwrap();
         assert_eq!(after.overview.pageviews, 0);
         assert_eq!(
@@ -1411,5 +1420,160 @@ mod tests {
             .unwrap();
         assert_eq!(sess_count, 0);
         assert_eq!(dv_count, 0);
+    }
+
+    #[test]
+    fn audience_split_independent_of_limit_and_no_bot_404_double_count() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(WriterConfig {
+            db_path: dir.path().join("audience.db"),
+            flush_interval_ms: 50,
+            flush_batch_size: 100,
+            dedup_window_secs: 0,
+            retention_days: 90,
+            rollup_retention_days: None,
+        })
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+
+        let mut events = Vec::new();
+        for i in 0..20u8 {
+            events.push(IngestEvent {
+                site_id: "aud".into(),
+                ts: now - 60,
+                visitor_hash: [i; 16],
+                path: "/docs".into(),
+                status: 200,
+                traffic_kind: TrafficKind::AiCrawler,
+                bot_name: Some("GPTBot".into()),
+                source: EventSource::Server,
+                ..Default::default()
+            });
+        }
+        for i in 20..30u8 {
+            events.push(IngestEvent {
+                site_id: "aud".into(),
+                ts: now - 60,
+                visitor_hash: [i; 16],
+                path: "/docs".into(),
+                status: 200,
+                traffic_kind: TrafficKind::AiCrawler,
+                bot_name: Some("ChatGPT-User".into()),
+                source: EventSource::Server,
+                ..Default::default()
+            });
+        }
+        // 1 bot 404 + 1 human server 404 + 1 human 200.
+        events.push(IngestEvent {
+            site_id: "aud".into(),
+            ts: now - 60,
+            visitor_hash: [90; 16],
+            path: "/wp-login.php".into(),
+            status: 404,
+            traffic_kind: TrafficKind::Bot,
+            bot_name: Some("Scanner".into()),
+            source: EventSource::Server,
+            ..Default::default()
+        });
+        events.push(IngestEvent {
+            site_id: "aud".into(),
+            ts: now - 60,
+            visitor_hash: [91; 16],
+            path: "/missing-page".into(),
+            status: 404,
+            traffic_kind: TrafficKind::Human,
+            source: EventSource::Server,
+            ..Default::default()
+        });
+        events.push(IngestEvent {
+            site_id: "aud".into(),
+            ts: now - 60,
+            visitor_hash: [92; 16],
+            path: "/".into(),
+            status: 200,
+            traffic_kind: TrafficKind::Human,
+            source: EventSource::Server,
+            ..Default::default()
+        });
+        // Separate site with ONLY a single bot 404 to verify zero double-counting.
+        events.push(IngestEvent {
+            site_id: "bot404".into(),
+            ts: now - 60,
+            visitor_hash: [99; 16],
+            path: "/.env".into(),
+            status: 404,
+            traffic_kind: TrafficKind::Bot,
+            bot_name: Some("Scanner".into()),
+            source: EventSource::Server,
+            ..Default::default()
+        });
+
+        assert!(store.writer().try_send_events(events));
+        store.writer().flush_blocking();
+
+        let r1 = store
+            .query_report("aud", now - 7200, now + 3600, 1)
+            .unwrap();
+        let r20 = store
+            .query_report("aud", now - 7200, now + 3600, 20)
+            .unwrap();
+        assert_eq!(r1.overview.ai_crawler_hits, 30);
+        assert_eq!(r1.audience.crawlers, 20);
+        assert_eq!(r1.audience.assistants, 10);
+        assert_eq!(r1.audience.crawlers, r20.audience.crawlers);
+        assert_eq!(r1.audience.assistants, r20.audience.assistants);
+        assert_eq!(r1.audience.junk, r20.audience.junk);
+        assert_eq!(r1.overview.bot_hits, 1);
+        assert_eq!(
+            r1.audience.junk, 2,
+            "1 bot 404 + 1 human server 404 = 2 junk (not 3)"
+        );
+
+        let b404 = store
+            .query_report("bot404", now - 7200, now + 3600, 10)
+            .unwrap();
+        assert_eq!(b404.overview.bot_hits, 1);
+        assert_eq!(
+            b404.audience.junk, 1,
+            "single bot 404 must count once as junk, not twice"
+        );
+
+        // Verify query_site_report_auto uses the same hour-aligned window as overview
+        // (regression test: an event in the hour before cur_from must not leak into audience).
+        let auto_from = now - 24 * 3600;
+        let auto_to = now;
+        let conn = store.read_conn().unwrap();
+        let auto_report = query::query_site_report_auto(
+            &conn,
+            "aud",
+            auto_from,
+            auto_to,
+            1,
+            &query::ReportFilter::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            auto_report.audience.crawlers + auto_report.audience.assistants,
+            auto_report.overview.ai_crawler_hits,
+            "auto report audience AI totals must match aligned overview AI hits"
+        );
+    }
+
+    #[test]
+    fn set_retention_updates_existing_writer_in_place() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(WriterConfig {
+            db_path: dir.path().join("retention.db"),
+            flush_interval_ms: 50,
+            flush_batch_size: 100,
+            dedup_window_secs: 0,
+            retention_days: 30,
+            rollup_retention_days: Some(365),
+        })
+        .unwrap();
+        assert_eq!(store.retention_days(), (30, Some(365)));
+        store.set_retention(90, Some(730));
+        assert_eq!(store.retention_days(), (90, Some(730)));
     }
 }

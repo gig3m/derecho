@@ -288,12 +288,58 @@ function stripWww(h) {
   return h.toLowerCase().replace(/^www\./, "");
 }
 
+function isGoogleCctld(host) {
+  if (!host.startsWith("google.")) return false;
+  const rest = host.slice("google.".length);
+  if (rest.length === 2 && /^[a-z]{2}$/.test(rest)) return true;
+  if (rest.startsWith("co.") && rest.length === 5 && /^[a-z]{2}$/.test(rest.slice(3))) return true;
+  if (rest.startsWith("com.") && rest.length === 6 && /^[a-z]{2}$/.test(rest.slice(4))) return true;
+  return false;
+}
+
+function normalizeReferrerHost(host) {
+  switch (host) {
+    case "t.co":
+      return "x.com";
+    case "l.facebook.com":
+    case "m.facebook.com":
+    case "lm.facebook.com":
+    case "web.facebook.com":
+    case "fb.com":
+      return "facebook.com";
+    case "l.instagram.com":
+    case "m.instagram.com":
+      return "instagram.com";
+    case "old.reddit.com":
+    case "out.reddit.com":
+    case "np.reddit.com":
+    case "amp.reddit.com":
+      return "reddit.com";
+    case "lnkd.in":
+      return "linkedin.com";
+    case "l.threads.net":
+      return "threads.net";
+    case "m.youtube.com":
+    case "youtu.be":
+      return "youtube.com";
+    case "gemini.google.com":
+      return "gemini.google.com";
+    default:
+      if (host === "google.com" || host.endsWith(".google.com") || isGoogleCctld(host)) {
+        return "google.com";
+      }
+      return host;
+  }
+}
+
 function extractReferrerHost(referrer, selfHosts) {
   if (!referrer) return undefined;
   try {
-    const host = stripWww(new URL(referrer).hostname);
-    if (!host || selfHosts.has(host)) return undefined;
-    return host;
+    const stripped = stripWww(new URL(referrer).hostname);
+    if (!stripped) return undefined;
+    const normalized = normalizeReferrerHost(stripped);
+    if (selfHosts.has(stripped) || selfHosts.has(normalized)) return undefined;
+    return normalized;
   } catch {
     return undefined;
   }
@@ -415,8 +461,6 @@ export function normalizePath(rawPath) {
   const idx = rawPath.indexOf("?");
   let p = idx >= 0 ? rawPath.slice(0, idx) : rawPath;
   if (!p.startsWith("/")) p = `/${p}`;
-  if (p === "/index.html") p = "/";
-  else if (p.endsWith("/index.html")) p = p.slice(0, -"/index.html".length) || "/";
   while (p.length > 1 && p.endsWith("/")) {
     p = p.slice(0, -1);
   }
@@ -524,12 +568,23 @@ export function createEdgeBridge(opts) {
   const retryBaseMs = Number.isInteger(opts.retryBaseMs) ? Math.max(0, opts.retryBaseMs) : 150;
   const onDeliveryError = typeof opts.onDeliveryError === "function" ? opts.onDeliveryError : null;
 
+  function nextBatchId() {
+    const arr = new Uint32Array(2);
+    crypto.getRandomValues(arr);
+    // Positive 53-bit integer safe in JSON / JS Number and Rust u64 (1..=2^53-1).
+    const hi = arr[0] & 0x001fffff;
+    const id = hi * 0x100000000 + arr[1];
+    return id > 0 ? id : 1;
+  }
+
   async function shipEvent(event) {
     if (!hubUrl || !token) return false;
+    const batchId = nextBatchId();
     const body = JSON.stringify({
       agent_id: agentId,
       version,
       spool_depth: 0,
+      batch_id: batchId,
       events: [event],
     });
     let lastStatus = 0;

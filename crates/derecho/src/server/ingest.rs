@@ -54,8 +54,12 @@ const SEEN_BATCH_TTL_SECS: i64 = 86_400;
 
 #[derive(Default)]
 struct BatchDedupInner {
-    seen: HashMap<(String, u64), i64>,
-    order: VecDeque<(String, u64)>,
+    /// Maps `(agent_id, batch_id)` -> `(claimed_at_ts, generation_seq)`.
+    seen: HashMap<(String, u64), (i64, u64)>,
+    /// FIFO eviction queue storing `(key, generation_seq)` so stale entries left behind by
+    /// `release()` or expired re-claims can never evict a newer active claim.
+    order: VecDeque<((String, u64), u64)>,
+    next_seq: u64,
 }
 
 /// Bounded 24-hour idempotency cache for `(agent_id, batch_id)` so retried agent batches
@@ -66,30 +70,38 @@ pub struct BatchIdDeduper {
 }
 
 impl BatchIdDeduper {
-    pub fn has_seen(&self, agent_id: &str, batch_id: u64, now_ts: i64) -> bool {
+    /// Atomically claim `(agent_id, batch_id)` under a single lock so concurrent duplicate
+    /// submissions cannot both pass admission. Returns `false` if already claimed within TTL.
+    pub fn try_claim(&self, agent_id: &str, batch_id: u64, now_ts: i64) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let key = (agent_id.to_string(), batch_id);
-        match guard.seen.get(&key).copied() {
-            Some(ts) if now_ts.saturating_sub(ts) <= SEEN_BATCH_TTL_SECS => true,
-            Some(_) => {
-                guard.seen.remove(&key);
-                false
+        if let Some((ts, _)) = guard.seen.get(&key).copied() {
+            if now_ts.saturating_sub(ts) <= SEEN_BATCH_TTL_SECS {
+                return false;
             }
-            None => false,
+            guard.seen.remove(&key);
         }
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        let seq = guard.next_seq;
+        guard.seen.insert(key.clone(), (now_ts, seq));
+        guard.order.push_back((key, seq));
+        while guard.seen.len() > MAX_SEEN_BATCHES || guard.order.len() > MAX_SEEN_BATCHES * 2 {
+            let Some((old_key, old_seq)) = guard.order.pop_front() else {
+                break;
+            };
+            if guard.seen.get(&old_key).is_some_and(|&(_, s)| s == old_seq) {
+                guard.seen.remove(&old_key);
+            }
+        }
+        true
     }
 
-    pub fn record(&self, agent_id: &str, batch_id: u64, now_ts: i64) {
+    /// Release a claimed `(agent_id, batch_id)` if downstream enqueue fails (503 backpressure),
+    /// allowing the agent's retry to be accepted.
+    pub fn release(&self, agent_id: &str, batch_id: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let key = (agent_id.to_string(), batch_id);
-        if guard.seen.insert(key.clone(), now_ts).is_none() {
-            guard.order.push_back(key);
-            while guard.order.len() > MAX_SEEN_BATCHES {
-                if let Some(old) = guard.order.pop_front() {
-                    guard.seen.remove(&old);
-                }
-            }
-        }
+        guard.seen.remove(&key);
     }
 }
 
@@ -261,9 +273,19 @@ pub async fn handle_batch(
         }
     };
 
+    // Check size cap BEFORE claiming batch_id so 413-rejected batches are never marked seen.
+    let total_in = payload.events.len();
+    if total_in > MAX_BATCH_EVENTS {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("batch exceeds max {MAX_BATCH_EVENTS} events"),
+        )
+            .into_response();
+    }
+
     let now = Utc::now().timestamp();
     if let Some(bid) = payload.batch_id
-        && batch_dedup.has_seen(&payload.agent_id, bid, now)
+        && !batch_dedup.try_claim(&payload.agent_id, bid, now)
     {
         return Json(BatchAck {
             accepted: 0,
@@ -273,14 +295,6 @@ pub async fn handle_batch(
     }
 
     // Drop events for unconfigured site IDs so rogue/misconfigured agents cannot pollute storage.
-    let total_in = payload.events.len();
-    if total_in > MAX_BATCH_EVENTS {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("batch exceeds max {MAX_BATCH_EVENTS} events"),
-        )
-            .into_response();
-    }
     let valid_events: Vec<_> = payload
         .events
         .into_iter()
@@ -354,6 +368,9 @@ pub async fn handle_batch(
         0
     };
     if count > 0 && accepted == 0 {
+        if let Some(bid) = payload.batch_id {
+            batch_dedup.release(&payload.agent_id, bid);
+        }
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(BatchAck {
@@ -362,10 +379,6 @@ pub async fn handle_batch(
             }),
         )
             .into_response();
-    }
-
-    if let Some(bid) = payload.batch_id {
-        batch_dedup.record(&payload.agent_id, bid, now);
     }
 
     for hit in goal_hits {
@@ -758,4 +771,38 @@ fn enqueue_client_hit(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     StatusCode::ACCEPTED.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn batch_id_deduper_is_atomic_across_concurrent_threads() {
+        let deduper = Arc::new(BatchIdDeduper::default());
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let d = Arc::clone(&deduper);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                d.try_claim("agent-1", 42, 1_700_000_000)
+            }));
+        }
+        let admitted: usize = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread joined"))
+            .filter(|&ok| ok)
+            .count();
+        assert_eq!(
+            admitted, 1,
+            "exactly one concurrent caller may claim a batch_id"
+        );
+
+        // Releasing a failed enqueue allows retry to succeed.
+        deduper.release("agent-1", 42);
+        assert!(deduper.try_claim("agent-1", 42, 1_700_000_001));
+    }
 }

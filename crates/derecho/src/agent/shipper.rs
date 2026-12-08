@@ -26,6 +26,9 @@ pub struct HubShipper {
     next_catalog_sync: Mutex<Option<Instant>>,
     next_sites_sync: Mutex<Option<Instant>>,
     last_contact: Mutex<Option<Instant>>,
+    /// Frozen upper spool row id for an unacknowledged batch so retries resend the exact
+    /// same `batch_id` and row slice even if new events arrive during retry backoff.
+    in_flight_max_id: Mutex<Option<i64>>,
 }
 
 impl HubShipper {
@@ -45,6 +48,7 @@ impl HubShipper {
             next_catalog_sync: Mutex::new(None),
             next_sites_sync: Mutex::new(None),
             last_contact: Mutex::new(None),
+            in_flight_max_id: Mutex::new(None),
         })
     }
 
@@ -222,7 +226,24 @@ impl HubShipper {
     /// (and once on startup) so Fleet Health can distinguish quiet agents from offline ones.
     /// Returns the number of accepted events.
     pub async fn ship_once(&self, spool: &LocalSpool) -> anyhow::Result<usize> {
-        let rows = spool.peek_batch(self.batch_size)?;
+        let pinned = *self
+            .in_flight_max_id
+            .lock()
+            .expect("in_flight_max_id lock poisoned");
+        let rows = if let Some(pinned_max_id) = pinned {
+            let pinned_rows = spool.peek_batch_up_to(pinned_max_id, self.batch_size)?;
+            if pinned_rows.is_empty() {
+                *self
+                    .in_flight_max_id
+                    .lock()
+                    .expect("in_flight_max_id lock poisoned") = None;
+                spool.peek_batch(self.batch_size)?
+            } else {
+                pinned_rows
+            }
+        } else {
+            spool.peek_batch(self.batch_size)?
+        };
         let (max_id, events, spool_depth) = if rows.is_empty() {
             let needs_heartbeat = {
                 let guard = self.last_contact.lock().expect("heartbeat lock poisoned");
@@ -234,6 +255,10 @@ impl HubShipper {
             (None, Vec::new(), 0)
         } else {
             let max_id = rows.last().unwrap().0;
+            *self
+                .in_flight_max_id
+                .lock()
+                .expect("in_flight_max_id lock poisoned") = Some(max_id);
             let events: Vec<_> = rows.into_iter().map(|(_, ev)| ev).collect();
             let spool_depth = spool
                 .depth()
@@ -269,6 +294,10 @@ impl HubShipper {
             && let Some(id) = max_id
         {
             spool.ack_up_to(id)?;
+            *self
+                .in_flight_max_id
+                .lock()
+                .expect("in_flight_max_id lock poisoned") = None;
         }
         *self.last_contact.lock().expect("heartbeat lock poisoned") = Some(Instant::now());
         Ok(ack.accepted)

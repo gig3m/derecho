@@ -1408,7 +1408,8 @@ pub fn query_site_report_filtered(
             funnels: vec![],
             agents: query_agents_for_site(conn, site_id)?,
         };
-        report.audience = compute_audience_split(&report);
+        report.audience =
+            query_audience_split(conn, site_id, cur_from, to_ts, filter, &report.overview)?;
         return Ok(report);
     }
 
@@ -1827,7 +1828,7 @@ pub fn query_site_report_filtered(
         funnels: vec![],
         agents: query_agents_for_site(conn, site_id)?,
     };
-    report.audience = compute_audience_split(&report);
+    report.audience = query_audience_split(conn, site_id, q_from, to_ts, filter, &report.overview)?;
     Ok(report)
 }
 
@@ -2016,23 +2017,120 @@ pub fn query_funnels(
     Ok(out)
 }
 
-fn compute_audience_split(report: &SiteReport) -> AudienceSplit {
+/// Compute mutually-exclusive audience totals directly from SQL (independent of table `limit`,
+/// and never double-counting bot 404s that are already included in `overview.bot_hits`).
+fn query_audience_split(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    filter: &ReportFilter,
+    overview: &OverviewStats,
+) -> rusqlite::Result<AudienceSplit> {
     let mut assistants = 0i64;
     let mut crawlers = 0i64;
-    for bot in &report.ai_crawlers {
-        if is_user_assistant_bot(&bot.bot_name) {
-            assistants += bot.hits;
-        } else {
-            crawlers += bot.hits;
+
+    if !filter.has_drilldown() {
+        let from_hour = from_ts - from_ts.rem_euclid(3600);
+        let to_hour = to_ts - to_ts.rem_euclid(3600);
+        let mut stmt = conn.prepare(
+            "SELECT bot_name, COALESCE(SUM(signed_hits + address_verified_hits + declared_hits), 0)
+             FROM stats_ai_crawlers_hourly
+             WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3
+             GROUP BY bot_name",
+        )?;
+        for row in stmt.query_map(params![site_id, from_hour, to_hour], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (bot_name, hits) = row?;
+            if is_user_assistant_bot(&bot_name) {
+                assistants += hits;
+            } else {
+                crawlers += hits;
+            }
+        }
+    } else {
+        let sql = format!(
+            "SELECT COALESCE(bot_name, 'Unknown AI'), COUNT(*)
+             FROM raw_events
+             WHERE site_id = :site_id AND ts >= :from_ts AND ts <= :to_ts
+               AND traffic_kind = 'ai_crawler'
+               AND (basis IS NULL OR basis != 'impersonated')
+               {RAW_FILTER_SQL}
+             GROUP BY COALESCE(bot_name, 'Unknown AI')"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::named_params! {
+                ":site_id": site_id,
+                ":from_ts": from_ts,
+                ":to_ts": to_ts,
+                ":page": filter.page.as_deref(),
+                ":referrer": filter.referrer.as_deref(),
+                ":country": filter.country.as_deref(),
+                ":city": filter.city.as_deref(),
+                ":browser": filter.browser.as_deref(),
+                ":os": filter.os.as_deref(),
+                ":device": filter.device.as_deref(),
+                ":utm_source": filter.utm_source.as_deref(),
+                ":utm_campaign": filter.utm_campaign.as_deref(),
+                ":verified_only": 0i64,
+            },
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        for row in rows {
+            let (bot_name, hits) = row?;
+            if is_user_assistant_bot(&bot_name) {
+                assistants += hits;
+            } else {
+                crawlers += hits;
+            }
         }
     }
-    let error_404_hits: i64 = report.error_pages.iter().map(|p| p.pageviews).sum();
-    AudienceSplit {
-        people: report.overview.pageviews,
+
+    // Count only non-bot server 404 probes (bot 404s are already counted in `overview.bot_hits`).
+    let non_bot_404_probes: i64 = if !filter.has_drilldown() {
+        conn.query_row(
+            "SELECT COUNT(*) FROM raw_events
+             WHERE site_id = ?1 AND ts >= ?2 AND ts <= ?3
+               AND status = 404 AND traffic_kind = 'human' AND source = 'server'",
+            params![site_id, from_ts, to_ts],
+            |r| r.get(0),
+        )?
+    } else {
+        let sql = format!(
+            "SELECT COUNT(*) FROM raw_events
+             WHERE site_id = :site_id AND ts >= :from_ts AND ts <= :to_ts
+               AND status = 404 AND traffic_kind = 'human' AND source = 'server'
+               {RAW_FILTER_SQL}"
+        );
+        conn.query_row(
+            &sql,
+            rusqlite::named_params! {
+                ":site_id": site_id,
+                ":from_ts": from_ts,
+                ":to_ts": to_ts,
+                ":page": filter.page.as_deref(),
+                ":referrer": filter.referrer.as_deref(),
+                ":country": filter.country.as_deref(),
+                ":city": filter.city.as_deref(),
+                ":browser": filter.browser.as_deref(),
+                ":os": filter.os.as_deref(),
+                ":device": filter.device.as_deref(),
+                ":utm_source": filter.utm_source.as_deref(),
+                ":utm_campaign": filter.utm_campaign.as_deref(),
+                ":verified_only": 0i64,
+            },
+            |r| r.get(0),
+        )?
+    };
+
+    Ok(AudienceSplit {
+        people: overview.pageviews,
         assistants,
         crawlers,
-        junk: report.overview.bot_hits + error_404_hits,
-    }
+        junk: overview.bot_hits + non_bot_404_probes,
+    })
 }
 
 fn compute_change_findings(
@@ -2244,7 +2342,6 @@ pub fn query_site_report_auto_with_funnels(
             report.overview.unique_visitors,
         )?;
     }
-    report.audience = compute_audience_split(&report);
     if !filter.has_drilldown() {
         report.changes = compute_change_findings(conn, site_id, from_ts, to_ts, &report)?;
     }
