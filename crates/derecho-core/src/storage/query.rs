@@ -1384,7 +1384,7 @@ pub fn query_site_report_filtered(
         let previous = Some(query_overview(conn, site_id, prev_from, prev_to)?);
         let sessions = query_session_stats(conn, site_id, cur_from, to_ts, limit, filter)?;
 
-        return Ok(SiteReport {
+        let mut report = SiteReport {
             overview: query_overview(conn, site_id, cur_from, to_ts)?,
             previous,
             live_visitors,
@@ -1407,7 +1407,9 @@ pub fn query_site_report_filtered(
             annotations: vec![],
             funnels: vec![],
             agents: query_agents_for_site(conn, site_id)?,
-        });
+        };
+        report.audience = compute_audience_split(&report);
+        return Ok(report);
     }
 
     let q_from = if !filter.has_drilldown() {
@@ -1801,7 +1803,7 @@ pub fn query_site_report_filtered(
         campaigns
     };
 
-    Ok(SiteReport {
+    let mut report = SiteReport {
         overview,
         previous,
         live_visitors,
@@ -1824,7 +1826,9 @@ pub fn query_site_report_filtered(
         annotations: vec![],
         funnels: vec![],
         agents: query_agents_for_site(conn, site_id)?,
-    })
+    };
+    report.audience = compute_audience_split(&report);
+    Ok(report)
 }
 
 pub fn query_annotations(

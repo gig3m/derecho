@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "derecho"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "askama",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "derecho-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
