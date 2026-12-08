@@ -10,6 +10,7 @@
   --on-human: #ffffff;
   --human-fill: rgba(194, 65, 12, 0.12);
   --ai: #1d4ed8;
+  --on-ai: #ffffff;
   --ai-fill: rgba(29, 78, 216, 0.11);
   --bot: #475569;
   --ok: #166534;
@@ -51,6 +52,8 @@
   --on-human: #0f1115;
     --human-fill: rgba(255, 106, 26, 0.16);
     --ai: #5b9bff;
+  --on-ai: #141619;
+    --on-ai: #141619;
     --ai-fill: rgba(91, 155, 255, 0.14);
     --bot: #7c8594;
     --ok: #4ade80;
@@ -75,6 +78,7 @@
   --on-human: #0f1115;
   --human-fill: rgba(255, 106, 26, 0.16);
   --ai: #5b9bff;
+  --on-ai: #141619;
   --ai-fill: rgba(91, 155, 255, 0.14);
   --bot: #7c8594;
   --ok: #4ade80;
@@ -186,10 +190,14 @@ body {
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.site-select:hover,
+.site-select:hover {
+  border-color: var(--border-strong);
+}
+
 .site-select:focus-visible {
   border-color: var(--border-strong);
-  outline: none;
+  outline: 2px solid var(--human);
+  outline-offset: 2px;
 }
 
 .site-select-chevron {
@@ -464,9 +472,13 @@ body {
 }
 
 .swatch {
+  display: inline-block;
+  vertical-align: middle;
   width: 10px;
-  height: 3px;
+  height: 10px;
   border-radius: 2px;
+  margin-right: 6px;
+  flex-shrink: 0;
 }
 
 .swatch.human {
@@ -701,8 +713,16 @@ tr.row-bot td {
   color: var(--text-muted);
 }
 
+tr.row-bot td.status-err {
+  color: var(--err);
+}
+
 tr.row-bot:hover td {
   color: var(--text);
+}
+
+tr.row-bot:hover td.status-err {
+  color: var(--err);
 }
 
 tr.row-ai td:first-child {
@@ -732,8 +752,18 @@ tr.row-unverified td:first-child {
 }
 
 .cap-js {
-  color: var(--human);
+  color: #9a3412;
   background: var(--human-fill);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .cap-js {
+    color: var(--human);
+  }
+}
+
+:root[data-theme="dark"] .cap-js {
+  color: var(--human);
 }
 
 .cap-server,
@@ -1365,6 +1395,13 @@ canvas.sparkline {
     flex-wrap: wrap;
     gap: 10px;
   }
+  .topbar-left {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .live-pill {
+    display: none;
+  }
   .signout-link span {
     display: none;
   }
@@ -1449,16 +1486,12 @@ canvas.sparkline {
 .btn-cobalt {
   background: var(--ai);
   border-color: var(--ai);
-  color: #141619;
+  color: var(--on-ai);
 }
 
 .btn-cobalt:hover:not(:disabled) {
   opacity: 0.92;
   border-color: var(--ai);
-}
-
-:root[data-theme="light"] .btn-cobalt {
-  color: #ffffff;
 }
 
 .app-footer {
@@ -1551,10 +1584,14 @@ canvas.sparkline {
   transition: background 120ms ease;
 }
 
-.kebab-item:hover,
+.kebab-item:hover {
+  background: var(--surface-subtle);
+}
+
 .kebab-item:focus-visible {
   background: var(--surface-subtle);
-  outline: none;
+  outline: 2px solid var(--human);
+  outline-offset: -2px;
 }
 
 .kebab-danger {

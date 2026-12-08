@@ -51,7 +51,7 @@
       --ink-primary: #181a1f;
       --ink-body: #323741;
       --ink-muted: #525763;
-      --accent-orange: #c2410c;
+      --accent-orange: #9a3412;
     --on-accent: #ffffff;
       --accent-cobalt: #1d4ed8;
       --status-emerald: #166534;
@@ -70,7 +70,7 @@
     --ink-primary: #181a1f;
     --ink-body: #323741;
     --ink-muted: #525763;
-    --accent-orange: #c2410c;
+    --accent-orange: #9a3412;
     --on-accent: #ffffff;
     --accent-cobalt: #1d4ed8;
     --status-emerald: #166534;
@@ -693,8 +693,9 @@
   }
 
   .inline-input:focus {
-    outline: none;
     border-color: var(--accent-cobalt);
+    outline: 2px solid var(--accent-orange);
+    outline-offset: 2px;
   }
 
   .form-error {
@@ -1301,10 +1302,15 @@
     }
 
     const themeBtn = document.getElementById('themeToggle');
+    const isDark = function () {
+      const attr = root.getAttribute('data-theme');
+      if (attr === 'dark') return true;
+      if (attr === 'light') return false;
+      return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    };
     if (themeBtn) {
       themeBtn.addEventListener('click', function () {
-        const isLight = root.getAttribute('data-theme') === 'light';
-        const next = isLight ? 'dark' : 'light';
+        const next = isDark() ? 'light' : 'dark';
         root.setAttribute('data-theme', next);
         localStorage.setItem('derecho_theme', next);
       });

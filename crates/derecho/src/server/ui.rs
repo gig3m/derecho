@@ -2702,7 +2702,7 @@ pub async fn handle_slice(
             let server_requests = report.overview.server_requests();
             let kpis = vec![
                 SliceKpi {
-                    label: "Log requests".into(),
+                    label: "Requests".into(),
                     value: server_requests.to_string(),
                     val_class: String::new(),
                     sub: "Unverified + automated server hits".into(),
@@ -2804,10 +2804,10 @@ pub async fn handle_slice(
                 },
             ];
             (
-                "Log requests",
+                "Requests",
                 kpis,
                 "Hourly server-log requests",
-                "Log requests",
+                "Requests",
                 "requests",
                 "requests",
                 "req",

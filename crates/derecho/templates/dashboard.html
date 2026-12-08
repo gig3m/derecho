@@ -98,9 +98,9 @@
         {% if report.audience.crawlers > 0 %}<span class="aud-seg aud-crawlers" style="flex-grow: {{ report.audience.crawlers }}"></span>{% endif %}
       </div>
       <div class="audience-legend">
-        <span><span class="swatch human"></span>People <strong>{{ report.audience.people }}</strong></span>
-        <span><span class="swatch aud-ok"></span>Assistants <strong>{{ report.audience.assistants }}</strong></span>
-        <span><span class="swatch ai"></span>Crawlers <strong>{{ report.audience.crawlers }}</strong></span>
+        <span><span class="swatch human"></span>{% if is_log_only %}Unverified{% else %}People{% endif %} <strong>{{ self.num(report.audience.people) }}</strong></span>
+        <span><span class="swatch aud-ok"></span>Assistants <strong>{{ self.num(report.audience.assistants) }}</strong></span>
+        <span><span class="swatch ai"></span>Crawlers <strong>{{ self.num(report.audience.crawlers) }}</strong></span>
       </div>
       {% if !report.changes.is_empty() %}
       <div class="briefing-changes">
@@ -157,7 +157,7 @@
 
       <div class="chart-section">
         <div class="section-head">
-          <h2>{% if is_log_only %}{% if hours <= 168 %}Hourly log requests{% else %}Log requests over time{% endif %}{% else %}{% if hours <= 168 %}Hourly traffic{% else %}Traffic over time{% endif %}{% endif %}</h2>
+          <h2>{% if is_log_only %}{% if hours <= 168 %}Hourly requests{% else %}Requests over time{% endif %}{% else %}{% if hours <= 168 %}Hourly traffic{% else %}Traffic over time{% endif %}{% endif %}</h2>
           <div class="legend">
             {% if is_log_only %}
             <span class="legend-item"><span class="swatch req"></span>Unverified requests</span>

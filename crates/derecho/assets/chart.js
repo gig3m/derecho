@@ -544,12 +544,13 @@
       )
     );
     const maxVal = (() => {
-      if (rawMaxVal <= 3) return rawMaxVal;
+      if (rawMaxVal <= 3) return 3;
       const roughStep = rawMaxVal / 3;
       const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
       const norm = roughStep / mag;
       const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
-      return Math.round(niceNorm * mag * 3);
+      const step = niceNorm * mag;
+      return Math.round(Math.ceil(rawMaxVal / step) * step);
     })();
 
     ctx.font = "12px Inter, system-ui, sans-serif";
@@ -671,7 +672,7 @@
 
       const primaryLabel =
         canvas.dataset.primaryLabel ||
-        (canvas.dataset.mode === "requests" ? "Log requests" : "Verified pageviews");
+        (canvas.dataset.mode === "requests" ? "Requests" : "Verified pageviews");
       if (canvas.dataset.single === "true") {
         tooltip.innerHTML =
           `<div class="tt-time">${fmtTooltip(pt.hour_ts)}</div>` +
