@@ -1,5 +1,6 @@
 use crate::wire::TrafficKind;
 use ipnet::IpNet;
+use minisign_verify::{PublicKey as MinisignPublicKey, Signature as MinisignSignature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -7,6 +8,28 @@ use std::net::IpAddr;
 use std::sync::{LazyLock, RwLock};
 
 const BUILTIN_CATALOG_JSON: &str = include_str!("../data/agent_catalog.json");
+
+/// Dedicated Ed25519 minisign public key (primary, key ID `454714EA3EC897A6`) for verifying
+/// signed Derecho agent catalog feeds (`dl.derecho.dev/catalog/latest.json` and Cloud live feed).
+pub const CATALOG_MINISIGN_PUBLIC_KEY: &str =
+    "RWSml8g+6hRHRbmZXINnCNiiItmOMOeLhWhvvLIEJJqB0S6Uw1L+/T+P";
+/// Dedicated backup Ed25519 minisign public key (key ID `B5F4B4D69C5B7864`) for zero-downtime key rotation.
+pub const CATALOG_MINISIGN_BACKUP_PUBLIC_KEY: &str =
+    "RWRkeFuc1rT0tQAeX64YFqWYr8CXdTMAajYvJDPssFJQr2c6gIxZse/S";
+/// Default public feed URL for open-source Derecho hubs (30-day delayed, CC BY 4.0).
+pub const DEFAULT_PUBLIC_CATALOG_URL: &str = "https://dl.derecho.dev/catalog/latest.json";
+/// Highest catalog `schema_version` supported by this build.
+pub const CATALOG_SCHEMA_VERSION: u32 = 1;
+/// Reject feeds whose integer `catalog_version` jumps more than 100,000 above the held version.
+pub const MAX_CATALOG_VERSION_JUMP: u64 = 100_000;
+
+fn default_feed() -> String {
+    "public".to_string()
+}
+
+fn default_schema_version() -> u32 {
+    CATALOG_SCHEMA_VERSION
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -20,7 +43,8 @@ pub enum AgentRole {
     Crawler,
     /// Uptime / health monitor.
     Monitor,
-    /// Generic bot, HTTP client, social previewer, scanner, etc.
+    /// Generic bot, HTTP client, social previewer, scanner, or unknown future role.
+    #[serde(other)]
     Other,
 }
 
@@ -55,8 +79,9 @@ impl AgentRole {
 pub enum AddressPolicy {
     /// An address outside the published range means impersonation.
     Strict,
-    /// An address outside the published range means "cannot verify".
+    /// An address outside the published range means "cannot verify" (also fallback for future policies).
     #[default]
+    #[serde(other)]
     Advisory,
 }
 
@@ -81,6 +106,10 @@ pub struct AgentEntry {
     /// Defaults to `true` for `Assistant | Search | Crawler` and `false` for `Monitor | Other`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<bool>,
+    /// Minimum Derecho binary version required to load this entry (e.g. `"0.2.3"`).
+    /// Older hubs skip entries whose `min_derecho` is newer than their own version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_derecho: Option<String>,
 }
 
 impl AgentEntry {
@@ -148,17 +177,56 @@ impl AgentEntry {
     }
 }
 
+/// Single-file signed catalog envelope published to `catalog/latest.json` and `catalog/v{N}.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogEnvelope {
+    /// Canonical JSON serialization of `AgentCatalog` (exact bytes covered by `signature`).
+    pub payload: String,
+    /// Standard minisign signature over `payload.as_bytes()` with trusted comment `derecho catalog ...`.
+    pub signature: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCatalog {
+    #[serde(default = "default_feed")]
+    pub feed: String,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_version: Option<u64>,
+    #[serde(default)]
+    pub classification_hash: String,
+    #[serde(default, alias = "issued_at", skip_serializing_if = "Option::is_none")]
     pub updated_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<String>,
     pub agents: Vec<AgentEntry>,
 }
 
 impl AgentCatalog {
+    /// Canonical version string: integer `catalog_version` if present, else legacy `version`.
+    pub fn effective_version_string(&self) -> String {
+        if let Some(n) = self.catalog_version {
+            n.to_string()
+        } else {
+            self.version.clone()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        if self.version.trim().is_empty() {
+        if self.schema_version == 0 || self.schema_version > CATALOG_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported catalog schema_version {} (max supported: {CATALOG_SCHEMA_VERSION})",
+                self.schema_version
+            ));
+        }
+        if self.effective_version_string().trim().is_empty() {
             return Err("agent catalog version must not be empty".to_string());
         }
         if self.agents.is_empty() {
@@ -169,6 +237,126 @@ impl AgentCatalog {
         }
         Ok(())
     }
+}
+
+/// Compute the deterministic `classification_hash` (SHA-256 hex) over classification-affecting
+/// fields only: `id`, `role`, `ua_tokens`, `signers`, `address_feed`, `fallback_cidrs`,
+/// `address_policy`, and `is_ai()`. Metadata-only edits leave this hash unchanged.
+pub fn compute_classification_hash(agents: &[AgentEntry]) -> String {
+    let mut rows: Vec<String> = agents
+        .iter()
+        .map(|a| {
+            let mut toks: Vec<String> = a
+                .ua_tokens
+                .iter()
+                .map(|t| t.trim().to_ascii_lowercase())
+                .collect();
+            toks.sort();
+            toks.dedup();
+            let mut signers: Vec<String> = a
+                .signers
+                .iter()
+                .filter_map(|s| normalize_signer_host(s))
+                .collect();
+            signers.sort();
+            signers.dedup();
+            let mut cidrs: Vec<String> = a
+                .fallback_cidrs
+                .iter()
+                .map(|c| c.trim().to_string())
+                .collect();
+            cidrs.sort();
+            cidrs.dedup();
+            format!(
+                "{}|{}|{}|{}|{}|{}|{:?}|{}",
+                a.id.to_ascii_lowercase(),
+                a.role.as_str(),
+                toks.join(","),
+                signers.join(","),
+                a.address_feed.as_deref().unwrap_or(""),
+                cidrs.join(","),
+                a.address_policy,
+                a.is_ai()
+            )
+        })
+        .collect();
+    rows.sort();
+    let mut hasher = Sha256::new();
+    for row in rows {
+        hasher.update(row.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
+    let clean = v.trim().strip_prefix('v').unwrap_or(v.trim());
+    let core = clean.split('-').next().unwrap_or(clean);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn entry_supported_by_current_derecho(entry: &AgentEntry) -> bool {
+    let Some(ref min_ver) = entry.min_derecho else {
+        return true;
+    };
+    let Some(req) = parse_semver_triple(min_ver) else {
+        return true;
+    };
+    let Some(cur) = parse_semver_triple(env!("CARGO_PKG_VERSION")) else {
+        return true;
+    };
+    cur >= req
+}
+
+/// Verify a single-file signed `CatalogEnvelope` against one or more minisign public keys
+/// (primary + backup), parse its `AgentCatalog`, and validate schema & classification hash.
+pub fn verify_catalog_envelope(raw_json: &[u8], pubkeys: &[&str]) -> Result<AgentCatalog, String> {
+    let envelope: CatalogEnvelope = serde_json::from_slice(raw_json)
+        .map_err(|e| format!("invalid catalog envelope JSON: {e}"))?;
+    let sig = MinisignSignature::decode(&envelope.signature)
+        .map_err(|e| format!("malformed catalog minisign signature: {e}"))?;
+    let trusted_comment = sig.trusted_comment();
+    if !trusted_comment.starts_with("derecho catalog ") {
+        return Err(format!(
+            "unexpected catalog signature trusted comment: {trusted_comment:?}"
+        ));
+    }
+
+    let mut verified = false;
+    for pk_b64 in pubkeys {
+        let Ok(pk) = MinisignPublicKey::from_base64(pk_b64) else {
+            continue;
+        };
+        if pk.verify(envelope.payload.as_bytes(), &sig, false).is_ok() {
+            verified = true;
+            break;
+        }
+    }
+    if !verified {
+        return Err("catalog minisign signature verification failed".to_string());
+    }
+
+    let mut catalog: AgentCatalog = serde_json::from_str(&envelope.payload)
+        .map_err(|e| format!("failed to parse verified catalog payload JSON: {e}"))?;
+    if catalog.version.is_empty()
+        && let Some(n) = catalog.catalog_version
+    {
+        catalog.version = n.to_string();
+    }
+    catalog.validate()?;
+    let computed = compute_classification_hash(&catalog.agents);
+    if !catalog.classification_hash.is_empty() && catalog.classification_hash != computed {
+        return Err(format!(
+            "catalog classification_hash mismatch (declared {}, computed {computed})",
+            catalog.classification_hash
+        ));
+    }
+    catalog.classification_hash = computed;
+    Ok(catalog)
 }
 
 #[derive(Debug, Clone)]
@@ -242,24 +430,25 @@ impl CompiledCatalog {
         }
 
         for (idx, ov) in overrides.iter().enumerate() {
-            if !consumed_overrides[idx] {
+            if !consumed_overrides[idx] && entry_supported_by_current_derecho(ov) {
                 merged_entries.push(ov.clone());
             }
         }
         for (b_idx, entry) in base.agents.iter().enumerate() {
-            if let Some(repl) = base_replacements.get(&b_idx) {
-                merged_entries.push(repl.clone());
-            } else {
-                merged_entries.push(entry.clone());
+            let chosen = base_replacements.get(&b_idx).unwrap_or(entry);
+            if entry_supported_by_current_derecho(chosen) {
+                merged_entries.push(chosen.clone());
             }
         }
 
+        let base_ver_str = base.effective_version_string();
         let effective_version = if overrides.is_empty() {
-            base.version.clone()
+            base_ver_str
         } else {
             let hash_hex = short_override_hash(overrides);
-            format!("{}+cfg-{hash_hex}", base.version)
+            format!("{base_ver_str}+cfg-{hash_hex}")
         };
+        let classification_hash = compute_classification_hash(&merged_entries);
 
         let mut ai_matchers = Vec::new();
         let mut bot_matchers = Vec::new();
@@ -314,8 +503,15 @@ impl CompiledCatalog {
 
         Self {
             effective: AgentCatalog {
+                feed: base.feed.clone(),
+                schema_version: base.schema_version,
                 version: effective_version,
+                catalog_version: base.catalog_version,
+                classification_hash,
                 updated_ts: base.updated_ts,
+                expires: base.expires,
+                license: base.license.clone(),
+                attribution: base.attribution.clone(),
                 agents: merged_entries,
             },
             ai_matchers,
@@ -384,6 +580,79 @@ static ACTIVE_CATALOG: LazyLock<RwLock<CatalogState>> = LazyLock::new(|| {
     })
 });
 
+/// Result of a checked catalog swap against the active base catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSwapResult {
+    pub version: String,
+    pub updated: bool,
+    pub classification_hash_changed: bool,
+}
+
+/// Validate version progression (rejects downgrades and >100,000 integer jumps, treats equal
+/// base versions as a no-op) and hot-swap the active base catalog if newer.
+/// Returns `classification_hash_changed` so callers trigger reclassification ONLY when
+/// classification-affecting fields (tokens, roles, signers, feeds, policy) actually changed.
+pub fn replace_feed_catalog_checked(catalog: AgentCatalog) -> Result<CatalogSwapResult, String> {
+    catalog.validate()?;
+    let mut guard = ACTIVE_CATALOG
+        .write()
+        .map_err(|_| "agent catalog lock poisoned".to_string())?;
+
+    if let (Some(incoming_num), Some(active_num)) =
+        (catalog.catalog_version, guard.base.catalog_version)
+    {
+        if incoming_num == active_num {
+            return Ok(CatalogSwapResult {
+                version: guard.compiled.effective.version.clone(),
+                updated: false,
+                classification_hash_changed: false,
+            });
+        }
+        if incoming_num < active_num {
+            return Err(format!(
+                "refusing agent catalog downgrade from v{active_num} to v{incoming_num}"
+            ));
+        }
+        if incoming_num.saturating_sub(active_num) > MAX_CATALOG_VERSION_JUMP {
+            return Err(format!(
+                "refusing agent catalog version jump from v{active_num} to v{incoming_num} (exceeds {MAX_CATALOG_VERSION_JUMP})"
+            ));
+        }
+    } else if catalog.catalog_version.is_none() && guard.base.catalog_version.is_none() {
+        let active_full = guard.compiled.effective.version.clone();
+        let active_base = active_full.split('+').next().unwrap_or(&active_full);
+        let incoming_base = catalog
+            .version
+            .split('+')
+            .next()
+            .unwrap_or(&catalog.version);
+        if incoming_base == active_base {
+            return Ok(CatalogSwapResult {
+                version: active_full,
+                updated: false,
+                classification_hash_changed: false,
+            });
+        }
+        if !version_is_newer(incoming_base, active_base) {
+            return Err(format!(
+                "refusing agent catalog downgrade from {active_base} to {incoming_base}"
+            ));
+        }
+    }
+
+    let prev_hash = guard.compiled.effective.classification_hash.clone();
+    let compiled = CompiledCatalog::build(&catalog, &guard.overrides);
+    let version = compiled.effective.version.clone();
+    let classification_hash_changed = compiled.effective.classification_hash != prev_hash;
+    guard.base = catalog;
+    guard.compiled = compiled;
+    Ok(CatalogSwapResult {
+        version,
+        updated: true,
+        classification_hash_changed,
+    })
+}
+
 /// Replace the active base catalog (from a verified signed feed or hub sync).
 /// Preserves any site-owner config overrides layered on top.
 pub fn replace_feed_catalog(catalog: AgentCatalog) -> Result<String, String> {
@@ -396,6 +665,31 @@ pub fn replace_feed_catalog(catalog: AgentCatalog) -> Result<String, String> {
     guard.base = catalog;
     guard.compiled = compiled;
     Ok(version)
+}
+
+/// Return the effective `classification_hash` (changes only when tokens/roles/signers/feeds change).
+pub fn catalog_classification_hash() -> String {
+    match ACTIVE_CATALOG.read() {
+        Ok(g) => g.compiled.effective.classification_hash.clone(),
+        Err(_) => compute_classification_hash(&builtin_catalog().agents),
+    }
+}
+
+/// Return `(feed, expires_ts)` for diagnostics (`doctor` / Cloud report badge).
+pub fn catalog_feed_and_expiry() -> (String, Option<i64>) {
+    match ACTIVE_CATALOG.read() {
+        Ok(g) => (
+            g.compiled.effective.feed.clone(),
+            g.compiled.effective.expires,
+        ),
+        Err(_) => ("public".to_string(), None),
+    }
+}
+
+/// Returns `true` if the active catalog has an `expires` timestamp in the past.
+/// An expired catalog is still used, but `doctor` warns the operator.
+pub fn catalog_is_expired(now_ts: i64) -> bool {
+    catalog_feed_and_expiry().1.is_some_and(|exp| now_ts > exp)
 }
 
 /// Set site-owner custom agent entries layered on top of the active feed/floor catalog.
@@ -412,6 +706,9 @@ pub fn set_config_agents(entries: Vec<AgentEntry>) -> Result<String, String> {
     guard.compiled = compiled;
     Ok(version)
 }
+
+#[cfg(test)]
+pub(crate) static CATALOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Reset the active catalog to the compiled-in floor with no overrides (primarily for tests).
 pub fn reset_to_builtin() {
@@ -712,9 +1009,15 @@ mod tests {
             fallback_cidrs: vec![],
             address_policy: AddressPolicy::Advisory,
             ai: None,
+            min_derecho: None,
         }];
         let compiled = CompiledCatalog::build(&base, &custom);
-        assert!(compiled.effective.version.starts_with(&base.version));
+        assert!(
+            compiled
+                .effective
+                .version
+                .starts_with(&base.effective_version_string())
+        );
         assert!(compiled.effective.version.contains("+cfg-"));
         assert!(compiled.by_name_lower.contains_key("acme-assistant"));
         assert!(compiled.by_signer_host.contains_key("acme.example"));
@@ -731,5 +1034,48 @@ mod tests {
             Some("chatgpt.com".to_string())
         );
         assert_eq!(normalize_signer_host("not a host!"), None);
+    }
+
+    #[test]
+    fn catalog_minisign_public_keys_parse_and_forward_compat_works() {
+        assert!(MinisignPublicKey::from_base64(CATALOG_MINISIGN_PUBLIC_KEY).is_ok());
+        assert!(MinisignPublicKey::from_base64(CATALOG_MINISIGN_BACKUP_PUBLIC_KEY).is_ok());
+
+        // Unknown future role & address_policy deserialize via #[serde(other)].
+        let future_json = r#"{
+            "id": "future-bot",
+            "name": "FutureBot",
+            "operator": "FutureCo",
+            "role": "quantum_agent",
+            "ua_tokens": ["futurebot"],
+            "address_policy": "future_mode",
+            "min_derecho": "99.0.0",
+            "unknown_future_field": true
+        }"#;
+        let entry: AgentEntry = serde_json::from_str(future_json).unwrap();
+        assert_eq!(entry.role, AgentRole::Other);
+        assert_eq!(entry.address_policy, AddressPolicy::Advisory);
+        assert!(!entry_supported_by_current_derecho(&entry));
+
+        // CompiledCatalog skips entries whose min_derecho exceeds current binary version.
+        let base = builtin_catalog();
+        let compiled = CompiledCatalog::build(&base, &[entry]);
+        assert!(!compiled.by_id_lower.contains_key("future-bot"));
+    }
+
+    #[test]
+    fn classification_hash_ignores_metadata_and_version_bounds_enforce_invariants() {
+        let mut cat1 = builtin_catalog();
+        let h1 = compute_classification_hash(&cat1.agents);
+        cat1.agents[0].operator = "Renamed Operator".into();
+        let h2 = compute_classification_hash(&cat1.agents);
+        assert_eq!(
+            h1, h2,
+            "metadata-only edit must not change classification_hash"
+        );
+
+        cat1.agents[0].ua_tokens.push("brand-new-token".into());
+        let h3 = compute_classification_hash(&cat1.agents);
+        assert_ne!(h1, h3, "adding a token must change classification_hash");
     }
 }

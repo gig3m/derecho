@@ -909,7 +909,8 @@ async fn agent_catalog_hot_swaps_and_syncs_to_agent_without_restart() {
     // 1. Start a mock hub serving /ingest/v1/catalog with a newly published agent entry
     //    AND a mock catalog feed serving an unsigned/tampered signature to prove rejection.
     let mut updated = builtin_catalog();
-    updated.version = "2026-12-08.99".to_string();
+    updated.catalog_version = Some(99);
+    updated.version = "99".to_string();
     updated.agents.insert(
         0,
         AgentEntry {
@@ -923,9 +924,15 @@ async fn agent_catalog_hot_swaps_and_syncs_to_agent_without_restart() {
             fallback_cidrs: vec![],
             address_policy: AddressPolicy::Advisory,
             ai: None,
+            min_derecho: None,
         },
     );
     let feed_json = serde_json::to_string(&updated).unwrap();
+    let forged_envelope = serde_json::to_string(&derecho_core::agents::CatalogEnvelope {
+        payload: feed_json.clone(),
+        signature: "untrusted comment: forged\nAAAA\ntrusted comment: forged\nBBBB\n".to_string(),
+    })
+    .unwrap();
     let hub_catalog = updated.clone();
 
     let mock_app = Router::new()
@@ -940,18 +947,14 @@ async fn agent_catalog_hot_swaps_and_syncs_to_agent_without_restart() {
             }),
         )
         .route(
-            "/catalog.json",
+            "/catalog/latest.json",
             get({
-                let j = feed_json.clone();
+                let j = forged_envelope.clone();
                 move || {
                     let j = j.clone();
                     async move { j }
                 }
             }),
-        )
-        .route(
-            "/catalog.json.minisig",
-            get(|| async { "untrusted comment: forged\nAAAA\ntrusted comment: forged\nBBBB\n" }),
         );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -961,11 +964,12 @@ async fn agent_catalog_hot_swaps_and_syncs_to_agent_without_restart() {
         axum::serve(listener, mock_app).await.unwrap();
     });
 
-    // 2. Verify a tampered/forged minisign feed is rejected and leaves active catalog untouched.
+    // 2. Verify a tampered/forged minisign envelope is rejected and leaves active catalog untouched.
     let before_ver = catalog_version();
-    let err = derecho::updater::refresh_catalog_feed(&format!("{base_url}/catalog.json"), None)
-        .await
-        .unwrap_err();
+    let err =
+        derecho::updater::refresh_catalog_feed(&format!("{base_url}/catalog/latest.json"), None)
+            .await
+            .unwrap_err();
     assert!(
         err.to_string().contains("minisig") || err.to_string().contains("signature"),
         "expected minisign failure, got: {err}"
@@ -985,8 +989,8 @@ async fn agent_catalog_hot_swaps_and_syncs_to_agent_without_restart() {
     };
     let shipper = derecho::agent::shipper::HubShipper::new(&agent_cfg).unwrap();
     let synced_ver = shipper.sync_catalog().await.unwrap();
-    assert_eq!(synced_ver.as_deref(), Some("2026-12-08.99"));
-    assert_eq!(catalog_version(), "2026-12-08.99");
+    assert_eq!(synced_ver.as_deref(), Some("99"));
+    assert_eq!(catalog_version(), "99");
 
     // 5. Immediately classifies Nova-Assistant as an AI Assistant.
     let after_cls = classify_request("Mozilla/5.0 Nova-Assistant/1.0", None, None);
@@ -999,13 +1003,14 @@ async fn agent_catalog_hot_swaps_and_syncs_to_agent_without_restart() {
     let cache_path = tmp.path().join("agent-catalog.json");
     std::fs::write(&cache_path, &feed_json).unwrap();
     reset_to_builtin();
-    assert_ne!(catalog_version(), "2026-12-08.99");
+    assert_ne!(catalog_version(), "99");
     let loaded: Option<String> = derecho::updater::load_cached_catalog(&cache_path);
-    assert_eq!(loaded.as_deref(), Some("2026-12-08.99"));
+    assert_eq!(loaded.as_deref(), Some("99"));
     assert_eq!(role_for_agent("Nova-Assistant"), AgentRole::Assistant);
 
     let mut older = builtin_catalog();
-    older.version = "2025-01-01.1".to_string();
+    older.catalog_version = Some(0);
+    older.version = "0".to_string();
     let older_path = tmp.path().join("older-catalog.json");
     std::fs::write(&older_path, serde_json::to_string(&older).unwrap()).unwrap();
     reset_to_builtin();

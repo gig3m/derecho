@@ -1065,11 +1065,11 @@ mod tests {
         );
     }
 
-    static CATALOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn reclassification_moves_past_events_rebuilds_rollups_and_is_idempotent() {
-        let _catalog_lock = CATALOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _catalog_lock = crate::agents::CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::agents::{
             AddressPolicy, AgentEntry, AgentRole, reset_to_builtin, set_config_agents,
         };
@@ -1176,6 +1176,7 @@ mod tests {
                 fallback_cidrs: vec![],
                 address_policy: AddressPolicy::Advisory,
                 ai: None,
+                min_derecho: None,
             },
             AgentEntry {
                 id: "later-signer".into(),
@@ -1188,6 +1189,7 @@ mod tests {
                 fallback_cidrs: vec![],
                 address_policy: AddressPolicy::Advisory,
                 ai: None,
+                min_derecho: None,
             },
         ])
         .unwrap();
@@ -1274,7 +1276,9 @@ mod tests {
 
     #[test]
     fn reclassification_rebuilds_sessions_and_daily_visitors_and_blocks_forged_wba_promotion() {
-        let _catalog_lock = CATALOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _catalog_lock = crate::agents::CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::agents::{
             AddressPolicy, AgentEntry, AgentRole, reset_to_builtin, set_config_agents,
         };
@@ -1356,6 +1360,7 @@ mod tests {
             fallback_cidrs: vec![],
             address_policy: AddressPolicy::Advisory,
             ai: None,
+            min_derecho: None,
         }])
         .unwrap();
 

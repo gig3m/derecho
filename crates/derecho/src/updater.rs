@@ -1,8 +1,8 @@
-use crate::cli::upgrade::{DEFAULT_DL_BASE, MINISIGN_PUBLIC_KEY, verify_minisign_catalog};
 use chrono::{Datelike, NaiveDate, Utc};
 use derecho_core::agents::{
-    AgentCatalog, address_feeds, catalog_signer_hosts, catalog_version, replace_feed_catalog,
-    version_is_newer,
+    AgentCatalog, CATALOG_MINISIGN_BACKUP_PUBLIC_KEY, CATALOG_MINISIGN_PUBLIC_KEY,
+    CatalogSwapResult, DEFAULT_PUBLIC_CATALOG_URL, address_feeds, catalog_signer_hosts,
+    replace_feed_catalog_checked, verify_catalog_envelope,
 };
 use derecho_core::botip::update_dynamic_bot_ips;
 use derecho_core::geo::{GeoIpHolder, GeoIpResolver};
@@ -25,12 +25,11 @@ use std::time::Duration;
 const GEOIP_STAMP_FILE: &str = ".dbip-version";
 const MAX_MMDB_DECOMPRESSED_BYTES: u64 = 250 * 1024 * 1024;
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
-const MAX_SIG_BYTES: usize = 4096;
 const MAX_JWK_DIR_BYTES: usize = 256 * 1024;
 const DAILY_INTERVAL: Duration = Duration::from_secs(86_400);
 
 pub fn default_catalog_url() -> String {
-    format!("{DEFAULT_DL_BASE}/catalog.json")
+    DEFAULT_PUBLIC_CATALOG_URL.to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,12 +228,18 @@ pub async fn update_geoip_files(
 /// Load a previously verified agent catalog from disk on startup (no-op if absent or older than
 /// the compiled-in floor so a binary upgrade is never downgraded by a stale cache).
 pub fn load_cached_catalog(cache_path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(cache_path).ok()?;
-    let catalog: AgentCatalog = serde_json::from_str(&raw).ok()?;
-    if !version_is_newer(&catalog.version, &catalog_version()) {
-        return None;
-    }
-    replace_feed_catalog(catalog).ok()
+    let raw = std::fs::read(cache_path).ok()?;
+    let catalog = verify_catalog_envelope(
+        &raw,
+        &[
+            CATALOG_MINISIGN_PUBLIC_KEY,
+            CATALOG_MINISIGN_BACKUP_PUBLIC_KEY,
+        ],
+    )
+    .or_else(|_| serde_json::from_slice::<AgentCatalog>(&raw).map_err(|e| e.to_string()))
+    .ok()?;
+    let res = replace_feed_catalog_checked(catalog).ok()?;
+    res.updated.then_some(res.version)
 }
 
 async fn read_bounded_bytes(
@@ -257,61 +262,50 @@ async fn read_bounded_bytes(
     Ok(buf)
 }
 
-/// Fetch, minisign-verify, and hot-swap the signed agent catalog feed.
-/// Rejects unsigned, tampered, oversized, or invalid catalogs while preserving the active catalog.
+/// Fetch, minisign-verify, and hot-swap the single-file signed agent catalog envelope.
+/// Rejects unsigned, tampered, oversized, downgraded, or unsupported-schema catalogs while
+/// preserving the active catalog.
 pub async fn refresh_catalog_feed(
     catalog_url: &str,
     cache_path: Option<&Path>,
-) -> anyhow::Result<String> {
-    refresh_catalog_feed_with_key(catalog_url, cache_path, MINISIGN_PUBLIC_KEY).await
+) -> anyhow::Result<CatalogSwapResult> {
+    refresh_catalog_feed_with_keys(
+        catalog_url,
+        cache_path,
+        &[
+            CATALOG_MINISIGN_PUBLIC_KEY,
+            CATALOG_MINISIGN_BACKUP_PUBLIC_KEY,
+        ],
+    )
+    .await
 }
 
-/// Same as `refresh_catalog_feed`, parameterized by minisign public key for testing.
-pub async fn refresh_catalog_feed_with_key(
+/// Same as `refresh_catalog_feed`, parameterized by minisign public keys for testing.
+pub async fn refresh_catalog_feed_with_keys(
     catalog_url: &str,
     cache_path: Option<&Path>,
-    pubkey_b64: &str,
-) -> anyhow::Result<String> {
+    pubkeys: &[&str],
+) -> anyhow::Result<CatalogSwapResult> {
     let client = Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("derecho/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
 
-    let sig_url = format!("{catalog_url}.minisig");
-
     let body_resp = client.get(catalog_url).send().await?.error_for_status()?;
-    let body_bytes = read_bounded_bytes(body_resp, MAX_CATALOG_BYTES, "catalog payload").await?;
+    let body_bytes = read_bounded_bytes(body_resp, MAX_CATALOG_BYTES, "catalog envelope").await?;
 
-    let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
-    let sig_bytes = read_bounded_bytes(sig_resp, MAX_SIG_BYTES, "catalog signature").await?;
-    let sig_text = std::str::from_utf8(&sig_bytes)
-        .map_err(|e| anyhow::anyhow!("catalog signature is not valid UTF-8: {e}"))?;
-
-    verify_minisign_catalog(&body_bytes, sig_text, pubkey_b64)?;
-
-    let mut catalog: AgentCatalog = serde_json::from_slice(&body_bytes)
-        .map_err(|e| anyhow::anyhow!("failed to parse verified agent catalog JSON: {e}"))?;
-    let active_full = catalog_version();
-    let active_base = active_full.split('+').next().unwrap_or(&active_full);
-    let incoming_base = catalog
-        .version
-        .split('+')
-        .next()
-        .unwrap_or(&catalog.version);
-    if incoming_base == active_base {
-        return Ok(active_full);
-    }
-    if !version_is_newer(incoming_base, active_base) {
-        anyhow::bail!("refusing agent catalog downgrade from {active_base} to {incoming_base}");
-    }
+    let mut catalog = verify_catalog_envelope(&body_bytes, pubkeys)
+        .map_err(|e| anyhow::anyhow!("catalog verification failed: {e}"))?;
     if catalog.updated_ts.is_none() {
         catalog.updated_ts = Some(Utc::now().timestamp());
     }
-    let version =
-        replace_feed_catalog(catalog).map_err(|e| anyhow::anyhow!("invalid agent catalog: {e}"))?;
+    let res = replace_feed_catalog_checked(catalog)
+        .map_err(|e| anyhow::anyhow!("invalid agent catalog: {e}"))?;
 
-    if let Some(path) = cache_path {
+    if res.updated
+        && let Some(path) = cache_path
+    {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -323,7 +317,7 @@ pub async fn refresh_catalog_feed_with_key(
         }
     }
 
-    Ok(version)
+    Ok(res)
 }
 
 /// Fetch official AI crawler IP JSON feeds declared in the active agent catalog and update
@@ -465,11 +459,16 @@ pub fn spawn_catalog_and_ip_refresher(
         tokio::time::sleep(Duration::from_secs(10)).await;
         loop {
             if auto_update_catalog {
-                let prev_ver = catalog_version();
                 match refresh_catalog_feed(&url, cache_path.as_deref()).await {
-                    Ok(ver) => {
-                        tracing::info!(version = %ver, "refreshed signed agent catalog");
-                        if ver != prev_ver
+                    Ok(res) => {
+                        if res.updated {
+                            tracing::info!(
+                                version = %res.version,
+                                hash_changed = res.classification_hash_changed,
+                                "refreshed signed agent catalog"
+                            );
+                        }
+                        if res.classification_hash_changed
                             && let Some(ref st) = store
                             && !st.writer().try_send_reclassify(ReclassifyOptions {
                                 site_id: None,
@@ -479,7 +478,7 @@ pub fn spawn_catalog_and_ip_refresher(
                             })
                         {
                             tracing::warn!(
-                                version = %ver,
+                                version = %res.version,
                                 "writer channel full; automatic catalog reclassification skipped (run `derecho reclassify` manually)"
                             );
                         }

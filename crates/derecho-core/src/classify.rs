@@ -758,6 +758,9 @@ mod tests {
 
     #[test]
     fn hub_authority_reclassifies_stale_collector_event_and_outranks_datacenter() {
+        let _catalog_lock = crate::agents::CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::agents::{
             AddressPolicy, AgentEntry, AgentRole, reset_to_builtin, set_config_agents,
         };
@@ -804,6 +807,7 @@ mod tests {
             fallback_cidrs: vec![],
             address_policy: AddressPolicy::Advisory,
             ai: None,
+            min_derecho: None,
         }])
         .unwrap();
 

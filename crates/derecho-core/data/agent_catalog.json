@@ -1,5 +1,10 @@
 {
-  "version": "2026-12-08.1",
+  "feed": "public",
+  "schema_version": 1,
+  "catalog_version": 1,
+  "version": "1",
+  "license": "CC-BY-4.0",
+  "attribution": "Derecho Agent Catalog (https://derecho.dev) — CC BY 4.0",
   "agents": [
     {
       "id": "oai-searchbot",

@@ -140,12 +140,22 @@ pub async fn run_doctor(config_path: &Path, json_output: bool) -> anyhow::Result
         });
     }
 
-    // Report active agent catalog version and Web Bot Auth signer key cache status.
+    // Report active agent catalog version, feed, expiry warning, and Web Bot Auth signer key cache status.
     let (cat_ver, cat_agents, _) = derecho_core::agents::catalog_stats();
+    let (cat_feed, cat_expires) = derecho_core::agents::catalog_feed_and_expiry();
+    let cat_expired = derecho_core::agents::catalog_is_expired(chrono::Utc::now().timestamp());
+    let cat_detail = if cat_expired {
+        format!(
+            "version {cat_ver} ({cat_feed} feed, {cat_agents} agents) — EXPIRED (expires={}, still in use)",
+            cat_expires.unwrap_or(0)
+        )
+    } else {
+        format!("version {cat_ver} ({cat_feed} feed, {cat_agents} agents)")
+    };
     checks.push(CheckItem {
         name: "agent_catalog".into(),
-        ok: true,
-        detail: format!("version {cat_ver} ({cat_agents} agents)"),
+        ok: !cat_expired,
+        detail: cat_detail,
     });
     let (signers, keys, key_ts) = derecho_core::webbotauth::signer_key_cache_stats();
     let key_detail = match key_ts {

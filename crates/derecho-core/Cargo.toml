@@ -12,6 +12,7 @@ ed25519-dalek.workspace = true
 hex.workspace = true
 ipnet = "2"
 maxminddb.workspace = true
+minisign-verify.workspace = true
 r2d2.workspace = true
 r2d2_sqlite.workspace = true
 rand.workspace = true
