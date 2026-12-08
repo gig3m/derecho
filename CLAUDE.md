@@ -14,6 +14,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+## CI & Pushes
+- **Watch CI after every push:** Whenever you push to a branch with GitHub Actions CI, do not consider the task done until the triggered run finishes green (`gh run list -L 5` / `gh run watch <id> --exit-status`).
+- **Respond to failures immediately:** If CI fails, inspect the failing logs (`gh run view <id> --log-failed`), fix the root cause, re-run local checks, push the fix, and watch the new CI run until it passes.
+- **Never ship or tag on red/pending CI:** Wait for CI to pass before tagging a release or handing off work as complete.
+
 ## Key Invariants
 - **Single-writer SQLite:** All writes go through the dedicated background writer thread in `derecho-core::storage::writer` in batched transactions. Dashboard/API reads use the read-only WAL pool.
 - **No raw IPs persisted:** Visitor identity is `SHA-256(daily_salt || site_id || ip || user_agent)` truncated to 16 bytes. Daily salts rotate every UTC day; only today's and yesterday's salts are persisted short-term in `kv_settings` (surviving mid-day restarts) and purged automatically after rotation.
