@@ -879,3 +879,132 @@ async fn password_login_session_and_rate_limit_e2e() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn agent_catalog_hot_swaps_and_syncs_to_agent_without_restart() {
+    use axum::{Router, routing::get};
+    use derecho_core::agents::{
+        AddressPolicy, AgentCatalog, AgentEntry, AgentRole, builtin_catalog, catalog_version,
+        reset_to_builtin, role_for_agent,
+    };
+    use derecho_core::classify::classify_request;
+    use derecho_core::wire::TrafficKind;
+
+    struct CatalogResetGuard;
+    impl Drop for CatalogResetGuard {
+        fn drop(&mut self) {
+            reset_to_builtin();
+        }
+    }
+    let _reset_guard = CatalogResetGuard;
+    reset_to_builtin();
+
+    // 1. Start a mock hub serving /ingest/v1/catalog with a newly published agent entry
+    //    AND a mock catalog feed serving an unsigned/tampered signature to prove rejection.
+    let mut updated = builtin_catalog();
+    updated.version = "2026-12-08.99".to_string();
+    updated.agents.insert(
+        0,
+        AgentEntry {
+            id: "nova-assistant".to_string(),
+            name: "Nova-Assistant".to_string(),
+            operator: "Nova".to_string(),
+            role: AgentRole::Assistant,
+            ua_tokens: vec!["nova-assistant".to_string()],
+            signers: vec![],
+            address_feed: None,
+            fallback_cidrs: vec![],
+            address_policy: AddressPolicy::Advisory,
+            ai: None,
+        },
+    );
+    let feed_json = serde_json::to_string(&updated).unwrap();
+    let hub_catalog = updated.clone();
+
+    let mock_app = Router::new()
+        .route(
+            "/ingest/v1/catalog",
+            get({
+                let c = hub_catalog.clone();
+                move || {
+                    let c = c.clone();
+                    async move { axum::Json(c) }
+                }
+            }),
+        )
+        .route(
+            "/catalog.json",
+            get({
+                let j = feed_json.clone();
+                move || {
+                    let j = j.clone();
+                    async move { j }
+                }
+            }),
+        )
+        .route(
+            "/catalog.json.minisig",
+            get(|| async { "untrusted comment: forged\nAAAA\ntrusted comment: forged\nBBBB\n" }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    // 2. Verify a tampered/forged minisign feed is rejected and leaves active catalog untouched.
+    let before_ver = catalog_version();
+    let err = derecho::updater::refresh_catalog_feed(&format!("{base_url}/catalog.json"), None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("minisig") || err.to_string().contains("signature"),
+        "expected minisign failure, got: {err}"
+    );
+    assert_eq!(catalog_version(), before_ver);
+
+    // 3. Before syncing, Nova-Assistant is not recognized as an AI agent.
+    let before_cls = classify_request("Mozilla/5.0 Nova-Assistant/1.0", None, None);
+    assert_ne!(before_cls.traffic_kind, TrafficKind::AiCrawler);
+
+    // 4. Remote agent syncs catalog from running hub with no restart or binary upgrade.
+    let agent_cfg = derecho_core::config::AgentConfig {
+        hub_url: base_url.clone(),
+        token: "test-token".to_string(),
+        agent_id: "test-agent".to_string(),
+        ..Default::default()
+    };
+    let shipper = derecho::agent::shipper::HubShipper::new(&agent_cfg).unwrap();
+    let synced_ver = shipper.sync_catalog().await.unwrap();
+    assert_eq!(synced_ver.as_deref(), Some("2026-12-08.99"));
+    assert_eq!(catalog_version(), "2026-12-08.99");
+
+    // 5. Immediately classifies Nova-Assistant as an AI Assistant.
+    let after_cls = classify_request("Mozilla/5.0 Nova-Assistant/1.0", None, None);
+    assert_eq!(after_cls.traffic_kind, TrafficKind::AiCrawler);
+    assert_eq!(after_cls.bot_name.as_deref(), Some("Nova-Assistant"));
+    assert_eq!(role_for_agent("Nova-Assistant"), AgentRole::Assistant);
+
+    // 6. Verify cached catalog round-trip on disk (newer loads; older does not downgrade).
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_path = tmp.path().join("agent-catalog.json");
+    std::fs::write(&cache_path, &feed_json).unwrap();
+    reset_to_builtin();
+    assert_ne!(catalog_version(), "2026-12-08.99");
+    let loaded: Option<String> = derecho::updater::load_cached_catalog(&cache_path);
+    assert_eq!(loaded.as_deref(), Some("2026-12-08.99"));
+    assert_eq!(role_for_agent("Nova-Assistant"), AgentRole::Assistant);
+
+    let mut older = builtin_catalog();
+    older.version = "2025-01-01.1".to_string();
+    let older_path = tmp.path().join("older-catalog.json");
+    std::fs::write(&older_path, serde_json::to_string(&older).unwrap()).unwrap();
+    reset_to_builtin();
+    assert_eq!(derecho::updater::load_cached_catalog(&older_path), None);
+
+    // Ensure AgentCatalog round-trip compiles cleanly; Drop guard resets global state.
+    let _: AgentCatalog = derecho_core::agents::current_catalog();
+    srv.abort();
+}

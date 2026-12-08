@@ -147,6 +147,26 @@ pub fn verify_minisign(
     Ok(())
 }
 
+/// Verify a minisign signature for an official agent catalog feed.
+/// Enforces domain separation via a `derecho catalog ` trusted comment prefix so release
+/// binary signatures cannot be replayed as catalog signatures.
+pub fn verify_minisign_catalog(bytes: &[u8], sig_text: &str, pubkey_b64: &str) -> Result<()> {
+    let pk = PublicKey::from_base64(pubkey_b64)
+        .map_err(|e| anyhow::anyhow!("invalid minisign public key: {e}"))?;
+    let sig = Signature::decode(sig_text)
+        .map_err(|e| anyhow::anyhow!("invalid .minisig signature file: {e}"))?;
+    pk.verify(bytes, &sig, false)
+        .map_err(|e| anyhow::anyhow!("minisign signature verification failed: {e}"))?;
+
+    let actual_comment = sig.trusted_comment();
+    if !actual_comment.starts_with("derecho catalog ") {
+        bail!(
+            "minisign trusted comment mismatch: expected 'derecho catalog ...', got {actual_comment:?}"
+        );
+    }
+    Ok(())
+}
+
 pub async fn run_upgrade(opts: UpgradeOptions) -> Result<()> {
     let artifact = platform_artifact()?;
     let current = env!("CARGO_PKG_VERSION").to_string();

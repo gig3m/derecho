@@ -1,4 +1,8 @@
+use crate::cli::upgrade::{DEFAULT_DL_BASE, MINISIGN_PUBLIC_KEY, verify_minisign_catalog};
 use chrono::{Datelike, NaiveDate, Utc};
+use derecho_core::agents::{
+    AgentCatalog, address_feeds, catalog_version, replace_feed_catalog, version_is_newer,
+};
 use derecho_core::botip::update_dynamic_bot_ips;
 use derecho_core::geo::{GeoIpHolder, GeoIpResolver};
 use flate2::read::GzDecoder;
@@ -13,21 +17,13 @@ use std::time::Duration;
 
 const GEOIP_STAMP_FILE: &str = ".dbip-version";
 const MAX_MMDB_DECOMPRESSED_BYTES: u64 = 250 * 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+const MAX_SIG_BYTES: usize = 4096;
 const DAILY_INTERVAL: Duration = Duration::from_secs(86_400);
 
-const AI_CRAWLER_FEEDS: &[(&str, &str)] = &[
-    ("GPTBot", "https://openai.com/gptbot.json"),
-    ("OAI-SearchBot", "https://openai.com/searchbot.json"),
-    ("ChatGPT-User", "https://openai.com/chatgpt-user.json"),
-    (
-        "PerplexityBot",
-        "https://www.perplexity.ai/perplexitybot.json",
-    ),
-    (
-        "Perplexity-User",
-        "https://www.perplexity.ai/perplexity-user.json",
-    ),
-];
+pub fn default_catalog_url() -> String {
+    format!("{DEFAULT_DL_BASE}/catalog.json")
+}
 
 #[derive(Debug, Deserialize)]
 struct PrefixFeed {
@@ -222,7 +218,95 @@ pub async fn update_geoip_files(
     Ok(Some((resolver, ym)))
 }
 
-/// Fetch official AI crawler IP JSON feeds and update the in-memory `DYNAMIC_BOT_IPS` table.
+/// Load a previously verified agent catalog from disk on startup (no-op if absent or older than
+/// the compiled-in floor so a binary upgrade is never downgraded by a stale cache).
+pub fn load_cached_catalog(cache_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let catalog: AgentCatalog = serde_json::from_str(&raw).ok()?;
+    if !version_is_newer(&catalog.version, &catalog_version()) {
+        return None;
+    }
+    replace_feed_catalog(catalog).ok()
+}
+
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        anyhow::bail!("{label} exceeded {max_bytes} byte safety cap");
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("{label} exceeded {max_bytes} byte safety cap");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Fetch, minisign-verify, and hot-swap the signed agent catalog feed.
+/// Rejects unsigned, tampered, oversized, or invalid catalogs while preserving the active catalog.
+pub async fn refresh_catalog_feed(
+    catalog_url: &str,
+    cache_path: Option<&Path>,
+) -> anyhow::Result<String> {
+    refresh_catalog_feed_with_key(catalog_url, cache_path, MINISIGN_PUBLIC_KEY).await
+}
+
+/// Same as `refresh_catalog_feed`, parameterized by minisign public key for testing.
+pub async fn refresh_catalog_feed_with_key(
+    catalog_url: &str,
+    cache_path: Option<&Path>,
+    pubkey_b64: &str,
+) -> anyhow::Result<String> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("derecho/{}", env!("CARGO_PKG_VERSION")))
+        .build()?;
+
+    let sig_url = format!("{catalog_url}.minisig");
+
+    let body_resp = client.get(catalog_url).send().await?.error_for_status()?;
+    let body_bytes = read_bounded_bytes(body_resp, MAX_CATALOG_BYTES, "catalog payload").await?;
+
+    let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
+    let sig_bytes = read_bounded_bytes(sig_resp, MAX_SIG_BYTES, "catalog signature").await?;
+    let sig_text = std::str::from_utf8(&sig_bytes)
+        .map_err(|e| anyhow::anyhow!("catalog signature is not valid UTF-8: {e}"))?;
+
+    verify_minisign_catalog(&body_bytes, sig_text, pubkey_b64)?;
+
+    let mut catalog: AgentCatalog = serde_json::from_slice(&body_bytes)
+        .map_err(|e| anyhow::anyhow!("failed to parse verified agent catalog JSON: {e}"))?;
+    if catalog.updated_ts.is_none() {
+        catalog.updated_ts = Some(Utc::now().timestamp());
+    }
+    let version =
+        replace_feed_catalog(catalog).map_err(|e| anyhow::anyhow!("invalid agent catalog: {e}"))?;
+
+    if let Some(path) = cache_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &body_bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    Ok(version)
+}
+
+/// Fetch official AI crawler IP JSON feeds declared in the active agent catalog and update
+/// the in-memory `DYNAMIC_BOT_IPS` table.
 /// Returns the total number of valid CIDR prefixes loaded across all feeds.
 pub async fn refresh_ai_crawler_ips() -> anyhow::Result<usize> {
     let client = Client::builder()
@@ -230,14 +314,15 @@ pub async fn refresh_ai_crawler_ips() -> anyhow::Result<usize> {
         .user_agent(format!("derecho/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
 
+    let feeds = address_feeds();
     let mut merged: HashMap<String, Vec<String>> = HashMap::new();
-    for (bot_name, url) in AI_CRAWLER_FEEDS {
-        match client.get(*url).send().await {
+    for (bot_name, url) in &feeds {
+        match client.get(url).send().await {
             Ok(resp) if resp.status().is_success() => match resp.text().await {
                 Ok(text) => {
                     let cidrs = parse_prefixes_json(&text);
                     if !cidrs.is_empty() {
-                        merged.insert((*bot_name).to_string(), cidrs);
+                        merged.insert(bot_name.clone(), cidrs);
                     }
                 }
                 Err(e) => tracing::debug!(bot = %bot_name, error = %e, "failed reading AI IP feed"),
@@ -256,11 +341,25 @@ pub async fn refresh_ai_crawler_ips() -> anyhow::Result<usize> {
     Ok(count)
 }
 
-/// Spawn a daily background loop that refreshes official AI crawler IP feeds on the hub.
-pub fn spawn_ai_bot_ip_refresher() {
+/// Spawn a daily background loop that refreshes the signed agent catalog feed (when enabled)
+/// and official AI crawler IP feeds on the hub.
+pub fn spawn_catalog_and_ip_refresher(
+    auto_update_catalog: bool,
+    catalog_url: Option<String>,
+    cache_path: Option<PathBuf>,
+) {
+    let url = catalog_url.unwrap_or_else(default_catalog_url);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         loop {
+            if auto_update_catalog {
+                match refresh_catalog_feed(&url, cache_path.as_deref()).await {
+                    Ok(ver) => tracing::info!(version = %ver, "refreshed signed agent catalog"),
+                    Err(e) => {
+                        tracing::debug!(error = %e, url = %url, "agent catalog refresh skipped; keeping active catalog")
+                    }
+                }
+            }
             match refresh_ai_crawler_ips().await {
                 Ok(n) => tracing::info!(cidrs = n, "refreshed official AI crawler IP ranges"),
                 Err(e) => {
@@ -270,6 +369,11 @@ pub fn spawn_ai_bot_ip_refresher() {
             tokio::time::sleep(DAILY_INTERVAL).await;
         }
     });
+}
+
+/// Spawn a daily background loop that refreshes official AI crawler IP feeds on the hub.
+pub fn spawn_ai_bot_ip_refresher() {
+    spawn_catalog_and_ip_refresher(false, None, None);
 }
 
 /// Spawn a daily background loop (with startup jitter) that keeps DB-IP City & ASN `.mmdb`

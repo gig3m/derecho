@@ -18,6 +18,8 @@ import { createNetlifyEdgeHandler } from "../src/netlify.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const classifyRsPath = path.resolve(__dirname, "../../../crates/derecho-core/src/classify.rs");
 const classifyRs = fs.readFileSync(classifyRsPath, "utf8");
+const catalogJsonPath = path.resolve(__dirname, "../../../crates/derecho-core/data/agent_catalog.json");
+const catalog = JSON.parse(fs.readFileSync(catalogJsonPath, "utf8"));
 
 function parseRustPairs(src, constName) {
   const re = new RegExp(`const ${constName}:[^=]+=\\s*&\\[([\\s\\S]*?)\\];`);
@@ -30,9 +32,24 @@ function parseRustPairs(src, constName) {
   return pairs;
 }
 
-// 1. Exact classifier table parity against derecho-core/src/classify.rs
-assert.deepEqual(AI_CRAWLERS, parseRustPairs(classifyRs, "AI_CRAWLERS"), "AI_CRAWLERS drifted from derecho-core");
-assert.deepEqual(KNOWN_BOTS, parseRustPairs(classifyRs, "KNOWN_BOTS"), "KNOWN_BOTS drifted from derecho-core");
+function catalogPairs(isAi) {
+  const pairs = [];
+  for (const agent of catalog.agents) {
+    const entryIsAi =
+      agent.ai !== undefined
+        ? agent.ai
+        : agent.role === "assistant" || agent.role === "search" || agent.role === "crawler";
+    if (entryIsAi !== isAi) continue;
+    for (const tok of agent.ua_tokens || []) {
+      pairs.push([tok.toLowerCase(), agent.name]);
+    }
+  }
+  return pairs;
+}
+
+// 1. Exact classifier table parity against derecho-core agent catalog & classify.rs
+assert.deepEqual(AI_CRAWLERS, catalogPairs(true), "AI_CRAWLERS drifted from derecho-core agent_catalog.json");
+assert.deepEqual(KNOWN_BOTS, catalogPairs(false), "KNOWN_BOTS drifted from derecho-core agent_catalog.json");
 assert.deepEqual(
   AI_REFERRAL_DOMAINS,
   parseRustPairs(classifyRs, "AI_REFERRAL_DOMAINS"),

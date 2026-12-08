@@ -260,7 +260,8 @@
           <table>
             <thead>
               <tr>
-                <th>Crawler</th>
+                <th>Agent</th>
+                <th>Role</th>
                 <th class="num">Hits</th>
                 <th class="num">Verified</th>
                 <th class="num">2xx</th>
@@ -272,6 +273,7 @@
               {% for row in report.ai_crawlers %}
               <tr>
                 <td class="mono">{{ row.bot_name }}</td>
+                <td class="muted">{{ row.role.display_label() }}</td>
                 <td class="num">{{ self.num(row.hits) }}</td>
                 <td class="num muted">
                   {% if row.verified_hits > 0 && row.spoofed_hits == 0 %}verified{% else if row.spoofed_hits > 0 && row.verified_hits == 0 %}spoofed{% else if row.verified_hits > 0 || row.spoofed_hits > 0 %}{{ row.verified_hits }}/{{ row.hits }}{% else %}unlisted{% endif %}

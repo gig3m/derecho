@@ -1,0 +1,299 @@
+{
+  "version": "2026-12-08.1",
+  "agents": [
+    {
+      "id": "oai-searchbot",
+      "name": "OAI-SearchBot",
+      "operator": "OpenAI",
+      "role": "search",
+      "ua_tokens": ["oai-searchbot"],
+      "address_feed": "https://openai.com/searchbot.json",
+      "fallback_cidrs": [
+        "20.15.240.64/28", "20.15.240.80/28", "20.15.240.96/28", "20.15.240.176/28",
+        "20.15.241.0/28", "20.15.242.128/28", "20.15.242.144/28", "20.15.242.192/28",
+        "40.83.2.64/28", "52.230.152.0/28", "23.98.142.176/28", "40.84.180.224/28",
+        "13.65.240.240/28", "20.171.206.0/24", "20.171.207.0/24", "4.227.36.0/25",
+        "172.182.202.0/25", "172.182.204.0/24", "172.182.207.0/25", "74.7.227.0/25",
+        "74.7.228.0/25", "74.7.230.0/25", "20.42.10.176/28", "172.203.190.128/28",
+        "51.8.102.0/24"
+      ],
+      "address_policy": "strict"
+    },
+    {
+      "id": "chatgpt-user",
+      "name": "ChatGPT-User",
+      "operator": "OpenAI",
+      "role": "assistant",
+      "ua_tokens": ["chatgpt-user"],
+      "signers": ["https://chatgpt.com"],
+      "address_feed": "https://openai.com/chatgpt-user.json",
+      "fallback_cidrs": [
+        "20.15.240.64/28", "20.15.240.80/28", "20.15.240.96/28", "20.15.240.176/28",
+        "20.15.241.0/28", "20.15.242.128/28", "20.15.242.144/28", "20.15.242.192/28",
+        "40.83.2.64/28", "52.230.152.0/28", "23.98.142.176/28", "40.84.180.224/28",
+        "13.65.240.240/28", "20.171.206.0/24", "20.171.207.0/24", "4.227.36.0/25",
+        "172.182.202.0/25", "172.182.204.0/24", "172.182.207.0/25", "74.7.227.0/25",
+        "74.7.228.0/25", "74.7.230.0/25", "20.42.10.176/28", "172.203.190.128/28",
+        "51.8.102.0/24"
+      ],
+      "address_policy": "strict"
+    },
+    {
+      "id": "gptbot",
+      "name": "GPTBot",
+      "operator": "OpenAI",
+      "role": "crawler",
+      "ua_tokens": ["gptbot"],
+      "address_feed": "https://openai.com/gptbot.json",
+      "fallback_cidrs": [
+        "20.15.240.64/28", "20.15.240.80/28", "20.15.240.96/28", "20.15.240.176/28",
+        "20.15.241.0/28", "20.15.242.128/28", "20.15.242.144/28", "20.15.242.192/28",
+        "40.83.2.64/28", "52.230.152.0/28", "23.98.142.176/28", "40.84.180.224/28",
+        "13.65.240.240/28", "20.171.206.0/24", "20.171.207.0/24", "4.227.36.0/25",
+        "172.182.202.0/25", "172.182.204.0/24", "172.182.207.0/25", "74.7.227.0/25",
+        "74.7.228.0/25", "74.7.230.0/25", "20.42.10.176/28", "172.203.190.128/28",
+        "51.8.102.0/24"
+      ],
+      "address_policy": "strict"
+    },
+    {
+      "id": "claude-searchbot",
+      "name": "Claude-SearchBot",
+      "operator": "Anthropic",
+      "role": "search",
+      "ua_tokens": ["claude-searchbot"],
+      "fallback_cidrs": ["160.79.104.0/21", "2607:6bc0::/48"],
+      "address_policy": "advisory"
+    },
+    {
+      "id": "claude-user",
+      "name": "Claude-User",
+      "operator": "Anthropic",
+      "role": "assistant",
+      "ua_tokens": ["claude-user"],
+      "fallback_cidrs": ["160.79.104.0/21", "2607:6bc0::/48"],
+      "address_policy": "advisory"
+    },
+    {
+      "id": "claude-agent",
+      "name": "Claude-Agent",
+      "operator": "Anthropic",
+      "role": "assistant",
+      "ua_tokens": ["claude-agent"],
+      "fallback_cidrs": ["160.79.104.0/21", "2607:6bc0::/48"],
+      "address_policy": "advisory"
+    },
+    {
+      "id": "claudebot",
+      "name": "ClaudeBot",
+      "operator": "Anthropic",
+      "role": "crawler",
+      "ua_tokens": ["claudebot"],
+      "fallback_cidrs": ["160.79.104.0/21", "2607:6bc0::/48"],
+      "address_policy": "advisory"
+    },
+    {
+      "id": "claude-web",
+      "name": "Claude-Web",
+      "operator": "Anthropic",
+      "role": "crawler",
+      "ua_tokens": ["claude-web"],
+      "fallback_cidrs": ["160.79.104.0/21", "2607:6bc0::/48"],
+      "address_policy": "advisory"
+    },
+    {
+      "id": "anthropic-ai",
+      "name": "anthropic-ai",
+      "operator": "Anthropic",
+      "role": "crawler",
+      "ua_tokens": ["anthropic-ai"],
+      "fallback_cidrs": ["160.79.104.0/21", "2607:6bc0::/48"],
+      "address_policy": "advisory"
+    },
+    {
+      "id": "perplexity-user",
+      "name": "Perplexity-User",
+      "operator": "Perplexity",
+      "role": "assistant",
+      "ua_tokens": ["perplexity-user"],
+      "address_feed": "https://www.perplexity.ai/perplexity-user.json",
+      "fallback_cidrs": [
+        "107.20.236.150/32", "3.224.62.45/32", "18.210.92.235/32",
+        "3.222.232.239/32", "3.211.124.183/32", "3.231.139.107/32",
+        "18.97.1.224/28", "18.97.9.96/29", "44.208.221.197/32"
+      ],
+      "address_policy": "strict"
+    },
+    {
+      "id": "perplexitybot",
+      "name": "PerplexityBot",
+      "operator": "Perplexity",
+      "role": "search",
+      "ua_tokens": ["perplexitybot"],
+      "address_feed": "https://www.perplexity.ai/perplexitybot.json",
+      "fallback_cidrs": [
+        "107.20.236.150/32", "3.224.62.45/32", "18.210.92.235/32",
+        "3.222.232.239/32", "3.211.124.183/32", "3.231.139.107/32",
+        "18.97.1.224/28", "18.97.9.96/29", "44.208.221.197/32"
+      ],
+      "address_policy": "strict"
+    },
+    {
+      "id": "google-agent",
+      "name": "Google-Agent",
+      "operator": "Google",
+      "role": "assistant",
+      "ua_tokens": ["google-agent"]
+    },
+    {
+      "id": "google-extended",
+      "name": "Google-Extended",
+      "operator": "Google",
+      "role": "crawler",
+      "ua_tokens": ["google-extended"]
+    },
+    {
+      "id": "googleother",
+      "name": "GoogleOther",
+      "operator": "Google",
+      "role": "crawler",
+      "ua_tokens": ["googleother"]
+    },
+    {
+      "id": "applebot-extended",
+      "name": "Applebot-Extended",
+      "operator": "Apple",
+      "role": "crawler",
+      "ua_tokens": ["applebot-extended"]
+    },
+    {
+      "id": "meta-externalagent",
+      "name": "Meta-ExternalAgent",
+      "operator": "Meta",
+      "role": "crawler",
+      "ua_tokens": ["meta-externalagent"]
+    },
+    {
+      "id": "meta-externalfetcher",
+      "name": "Meta-ExternalFetcher",
+      "operator": "Meta",
+      "role": "assistant",
+      "ua_tokens": ["meta-externalfetcher"]
+    },
+    {
+      "id": "bytespider",
+      "name": "Bytespider",
+      "operator": "ByteDance",
+      "role": "crawler",
+      "ua_tokens": ["bytespider"]
+    },
+    {
+      "id": "ccbot",
+      "name": "CCBot",
+      "operator": "Common Crawl",
+      "role": "crawler",
+      "ua_tokens": ["ccbot"]
+    },
+    {
+      "id": "amazonbot",
+      "name": "Amazonbot",
+      "operator": "Amazon",
+      "role": "crawler",
+      "ua_tokens": ["amazonbot"]
+    },
+    {
+      "id": "cohere-ai",
+      "name": "cohere-ai",
+      "operator": "Cohere",
+      "role": "crawler",
+      "ua_tokens": ["cohere-ai"]
+    },
+    {
+      "id": "diffbot",
+      "name": "Diffbot",
+      "operator": "Diffbot",
+      "role": "crawler",
+      "ua_tokens": ["diffbot"]
+    },
+    {
+      "id": "youbot",
+      "name": "YouBot",
+      "operator": "You.com",
+      "role": "crawler",
+      "ua_tokens": ["youbot"]
+    },
+    {
+      "id": "duckassistbot",
+      "name": "DuckAssistBot",
+      "operator": "DuckDuckGo",
+      "role": "assistant",
+      "ua_tokens": ["duckassistbot"]
+    },
+    {
+      "id": "mistralai-user",
+      "name": "MistralAI-User",
+      "operator": "Mistral AI",
+      "role": "assistant",
+      "ua_tokens": ["mistralai-user"]
+    },
+    { "id": "googlebot", "name": "Googlebot", "operator": "Google", "role": "search", "ua_tokens": ["googlebot"], "ai": false },
+    { "id": "bingbot", "name": "Bingbot", "operator": "Microsoft", "role": "search", "ua_tokens": ["bingbot"], "ai": false },
+    { "id": "duckduckbot", "name": "DuckDuckBot", "operator": "DuckDuckGo", "role": "search", "ua_tokens": ["duckduckbot"], "ai": false },
+    { "id": "applebot", "name": "Applebot", "operator": "Apple", "role": "search", "ua_tokens": ["applebot"], "ai": false },
+    { "id": "yandexbot", "name": "YandexBot", "operator": "Yandex", "role": "search", "ua_tokens": ["yandexbot"], "ai": false },
+    { "id": "baiduspider", "name": "Baiduspider", "operator": "Baidu", "role": "search", "ua_tokens": ["baiduspider"], "ai": false },
+    { "id": "ahrefsbot", "name": "AhrefsBot", "operator": "Ahrefs", "role": "crawler", "ua_tokens": ["ahrefsbot"], "ai": false },
+    { "id": "semrushbot", "name": "SemrushBot", "operator": "Semrush", "role": "crawler", "ua_tokens": ["semrushbot"], "ai": false },
+    { "id": "mj12bot", "name": "MJ12bot", "operator": "Majestic", "role": "crawler", "ua_tokens": ["mj12bot"], "ai": false },
+    { "id": "gatus", "name": "Gatus", "operator": "Gatus", "role": "monitor", "ua_tokens": ["gatus/"], "ai": false },
+    { "id": "uptime-kuma", "name": "Uptime-Kuma", "operator": "Uptime Kuma", "role": "monitor", "ua_tokens": ["uptime-kuma"], "ai": false },
+    { "id": "uptimerobot", "name": "UptimeRobot", "operator": "UptimeRobot", "role": "monitor", "ua_tokens": ["uptimerobot"], "ai": false },
+    { "id": "betterstack", "name": "BetterStack", "operator": "Better Stack", "role": "monitor", "ua_tokens": ["betterstack"], "ai": false },
+    { "id": "ohdear", "name": "OhDear", "operator": "Oh Dear", "role": "monitor", "ua_tokens": ["ohdear"], "ai": false },
+    { "id": "statuscake", "name": "StatusCake", "operator": "StatusCake", "role": "monitor", "ua_tokens": ["statuscake"], "ai": false },
+    { "id": "checkly", "name": "Checkly", "operator": "Checkly", "role": "monitor", "ua_tokens": ["checkly"], "ai": false },
+    { "id": "site24x7", "name": "Site24x7", "operator": "Site24x7", "role": "monitor", "ua_tokens": ["site24x7"], "ai": false },
+    { "id": "datadog", "name": "Datadog", "operator": "Datadog", "role": "monitor", "ua_tokens": ["datadog"], "ai": false },
+    { "id": "blackbox-exporter", "name": "BlackboxExporter", "operator": "Prometheus", "role": "monitor", "ua_tokens": ["blackbox exporter"], "ai": false },
+    { "id": "kube-probe", "name": "kube-probe", "operator": "Kubernetes", "role": "monitor", "ua_tokens": ["kube-probe"], "ai": false },
+    { "id": "hetrixtools", "name": "HetrixTools", "operator": "HetrixTools", "role": "monitor", "ua_tokens": ["hetrixtools"], "ai": false },
+    { "id": "freshping", "name": "Freshping", "operator": "Freshworks", "role": "monitor", "ua_tokens": ["freshping"], "ai": false },
+    { "id": "pingdom", "name": "Pingdom", "operator": "SolarWinds", "role": "monitor", "ua_tokens": ["pingdom"], "ai": false },
+    { "id": "facebookbot", "name": "FacebookBot", "operator": "Meta", "role": "other", "ua_tokens": ["facebookexternalhit"], "ai": false },
+    { "id": "twitterbot", "name": "Twitterbot", "operator": "X", "role": "other", "ua_tokens": ["twitterbot"], "ai": false },
+    { "id": "linkedinbot", "name": "LinkedInBot", "operator": "LinkedIn", "role": "other", "ua_tokens": ["linkedinbot"], "ai": false },
+    { "id": "slackbot", "name": "Slackbot", "operator": "Slack", "role": "other", "ua_tokens": ["slackbot"], "ai": false },
+    { "id": "discordbot", "name": "Discordbot", "operator": "Discord", "role": "other", "ua_tokens": ["discordbot"], "ai": false },
+    { "id": "whatsapp", "name": "WhatsApp", "operator": "Meta", "role": "other", "ua_tokens": ["whatsapp/"], "ai": false },
+    { "id": "telegrambot", "name": "TelegramBot", "operator": "Telegram", "role": "other", "ua_tokens": ["telegrambot"], "ai": false },
+    { "id": "headlesschrome", "name": "HeadlessChrome", "operator": "", "role": "other", "ua_tokens": ["headlesschrome"], "ai": false },
+    { "id": "playwright", "name": "Playwright", "operator": "", "role": "other", "ua_tokens": ["playwright"], "ai": false },
+    { "id": "puppeteer", "name": "Puppeteer", "operator": "", "role": "other", "ua_tokens": ["puppeteer"], "ai": false },
+    { "id": "phantomjs", "name": "PhantomJS", "operator": "", "role": "other", "ua_tokens": ["phantomjs"], "ai": false },
+    { "id": "selenium", "name": "Selenium", "operator": "", "role": "other", "ua_tokens": ["selenium"], "ai": false },
+    { "id": "curl", "name": "curl", "operator": "", "role": "other", "ua_tokens": ["curl/"], "ai": false },
+    { "id": "wget", "name": "wget", "operator": "", "role": "other", "ua_tokens": ["wget/"], "ai": false },
+    { "id": "httpie", "name": "HTTPie", "operator": "", "role": "other", "ua_tokens": ["httpie/"], "ai": false },
+    { "id": "python-requests", "name": "python-requests", "operator": "", "role": "other", "ua_tokens": ["python-requests"], "ai": false },
+    { "id": "python-urllib", "name": "python-urllib", "operator": "", "role": "other", "ua_tokens": ["python-urllib"], "ai": false },
+    { "id": "aiohttp", "name": "aiohttp", "operator": "", "role": "other", "ua_tokens": ["aiohttp/"], "ai": false },
+    { "id": "httpx", "name": "httpx", "operator": "", "role": "other", "ua_tokens": ["httpx/"], "ai": false },
+    { "id": "scrapy", "name": "Scrapy", "operator": "", "role": "other", "ua_tokens": ["scrapy/"], "ai": false },
+    { "id": "go-http-client", "name": "Go-http-client", "operator": "", "role": "other", "ua_tokens": ["go-http-client"], "ai": false },
+    { "id": "node-fetch", "name": "node-fetch", "operator": "", "role": "other", "ua_tokens": ["node-fetch"], "ai": false },
+    { "id": "undici", "name": "undici", "operator": "", "role": "other", "ua_tokens": ["undici"], "ai": false },
+    { "id": "axios", "name": "axios", "operator": "", "role": "other", "ua_tokens": ["axios/"], "ai": false },
+    { "id": "okhttp", "name": "okhttp", "operator": "", "role": "other", "ua_tokens": ["okhttp/"], "ai": false },
+    { "id": "reqwest", "name": "reqwest", "operator": "", "role": "other", "ua_tokens": ["reqwest/"], "ai": false },
+    { "id": "guzzlehttp", "name": "GuzzleHttp", "operator": "", "role": "other", "ua_tokens": ["guzzlehttp"], "ai": false },
+    { "id": "faraday", "name": "Faraday", "operator": "", "role": "other", "ua_tokens": ["faraday"], "ai": false },
+    { "id": "libwww-perl", "name": "libwww-perl", "operator": "", "role": "other", "ua_tokens": ["libwww-perl"], "ai": false },
+    { "id": "java", "name": "Java", "operator": "", "role": "other", "ua_tokens": ["java/"], "ai": false },
+    { "id": "zgrab", "name": "ZGrab", "operator": "", "role": "other", "ua_tokens": ["zgrab"], "ai": false },
+    { "id": "censys", "name": "Censys", "operator": "", "role": "other", "ua_tokens": ["censys"], "ai": false },
+    { "id": "shodan", "name": "Shodan", "operator": "", "role": "other", "ua_tokens": ["shodan"], "ai": false },
+    { "id": "masscan", "name": "Masscan", "operator": "", "role": "other", "ua_tokens": ["masscan"], "ai": false },
+    { "id": "nuclei", "name": "Nuclei", "operator": "", "role": "other", "ua_tokens": ["nuclei"], "ai": false },
+    { "id": "nmap", "name": "Nmap", "operator": "", "role": "other", "ua_tokens": ["nmap"], "ai": false }
+  ]
+}

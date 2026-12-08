@@ -130,6 +130,13 @@ pub async fn handle_get_bot_ips(State(state): State<AppState>, headers: HeaderMa
     Json(derecho_core::botip::export_dynamic_bot_ips()).into_response()
 }
 
+pub async fn handle_get_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorize_agent(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(derecho_core::agents::current_catalog()).into_response()
+}
+
 pub async fn handle_get_sites(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !authorize_agent(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();

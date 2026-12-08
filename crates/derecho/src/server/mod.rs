@@ -64,6 +64,7 @@ pub fn build_router(state: AppState) -> Router {
     let agent_ingest = Router::new()
         .route("/ingest/v1/salt", get(ingest::handle_get_salt))
         .route("/ingest/v1/bot-ips", get(ingest::handle_get_bot_ips))
+        .route("/ingest/v1/catalog", get(ingest::handle_get_catalog))
         .route("/ingest/v1/sites", get(ingest::handle_get_sites))
         .route("/ingest/v1/batch", post(ingest::handle_batch))
         .layer(RequestBodyLimitLayer::new(4 * 1024 * 1024));

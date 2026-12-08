@@ -1,3 +1,4 @@
+use crate::agents::{AgentRole, role_for_agent};
 use crate::config::GoalConfig;
 use crate::hash::utc_day;
 use rusqlite::{Connection, params};
@@ -63,6 +64,8 @@ pub struct TopReferrer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiCrawlerStat {
     pub bot_name: String,
+    #[serde(default)]
+    pub role: AgentRole,
     pub hits: i64,
     pub bytes: i64,
     pub status_2xx: i64,
@@ -396,16 +399,9 @@ impl FunnelStat {
 
 /// Returns true when an AI bot name represents an interactive user-triggered assistant
 /// fetching a page on behalf of a person (distinct from background training/indexing crawlers).
+/// Backed by the active agent catalog.
 pub fn is_user_assistant_bot(bot_name: &str) -> bool {
-    matches!(
-        bot_name,
-        "ChatGPT-User"
-            | "Claude-User"
-            | "Perplexity-User"
-            | "OAI-SearchBot"
-            | "DuckAssistBot"
-            | "MistralAI-User"
-    )
+    role_for_agent(bot_name).is_assistant()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -716,8 +712,11 @@ pub fn query_ai_crawlers(
          LIMIT ?4",
     )?;
     let rows = stmt.query_map(params![site_id, from_hour, to_hour, limit as i64], |r| {
+        let bot_name: String = r.get(0)?;
+        let role = role_for_agent(&bot_name);
         Ok(AiCrawlerStat {
-            bot_name: r.get(0)?,
+            bot_name,
+            role,
             hits: r.get(1)?,
             bytes: r.get(2)?,
             status_2xx: r.get(3)?,

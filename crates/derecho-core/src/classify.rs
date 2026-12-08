@@ -8,94 +8,6 @@ pub struct Classification {
     pub ai_referral: Option<String>,
 }
 
-const AI_CRAWLERS: &[(&str, &str)] = &[
-    ("oai-searchbot", "OAI-SearchBot"),
-    ("chatgpt-user", "ChatGPT-User"),
-    ("gptbot", "GPTBot"),
-    ("claude-searchbot", "Claude-SearchBot"),
-    ("claude-user", "Claude-User"),
-    ("claudebot", "ClaudeBot"),
-    ("claude-web", "Claude-Web"),
-    ("anthropic-ai", "anthropic-ai"),
-    ("perplexity-user", "Perplexity-User"),
-    ("perplexitybot", "PerplexityBot"),
-    ("google-extended", "Google-Extended"),
-    ("googleother", "GoogleOther"),
-    ("applebot-extended", "Applebot-Extended"),
-    ("meta-externalagent", "Meta-ExternalAgent"),
-    ("meta-externalfetcher", "Meta-ExternalFetcher"),
-    ("bytespider", "Bytespider"),
-    ("ccbot", "CCBot"),
-    ("amazonbot", "Amazonbot"),
-    ("cohere-ai", "cohere-ai"),
-    ("diffbot", "Diffbot"),
-    ("youbot", "YouBot"),
-    ("duckassistbot", "DuckAssistBot"),
-    ("mistralai-user", "MistralAI-User"),
-];
-
-const KNOWN_BOTS: &[(&str, &str)] = &[
-    ("googlebot", "Googlebot"),
-    ("bingbot", "Bingbot"),
-    ("duckduckbot", "DuckDuckBot"),
-    ("applebot", "Applebot"),
-    ("yandexbot", "YandexBot"),
-    ("baiduspider", "Baiduspider"),
-    ("ahrefsbot", "AhrefsBot"),
-    ("semrushbot", "SemrushBot"),
-    ("mj12bot", "MJ12bot"),
-    ("gatus/", "Gatus"),
-    ("uptime-kuma", "Uptime-Kuma"),
-    ("uptimerobot", "UptimeRobot"),
-    ("betterstack", "BetterStack"),
-    ("ohdear", "OhDear"),
-    ("statuscake", "StatusCake"),
-    ("checkly", "Checkly"),
-    ("site24x7", "Site24x7"),
-    ("datadog", "Datadog"),
-    ("blackbox exporter", "BlackboxExporter"),
-    ("kube-probe", "kube-probe"),
-    ("hetrixtools", "HetrixTools"),
-    ("freshping", "Freshping"),
-    ("pingdom", "Pingdom"),
-    ("facebookexternalhit", "FacebookBot"),
-    ("twitterbot", "Twitterbot"),
-    ("linkedinbot", "LinkedInBot"),
-    ("slackbot", "Slackbot"),
-    ("discordbot", "Discordbot"),
-    ("whatsapp/", "WhatsApp"),
-    ("telegrambot", "TelegramBot"),
-    ("headlesschrome", "HeadlessChrome"),
-    ("playwright", "Playwright"),
-    ("puppeteer", "Puppeteer"),
-    ("phantomjs", "PhantomJS"),
-    ("selenium", "Selenium"),
-    ("curl/", "curl"),
-    ("wget/", "wget"),
-    ("httpie/", "HTTPie"),
-    ("python-requests", "python-requests"),
-    ("python-urllib", "python-urllib"),
-    ("aiohttp/", "aiohttp"),
-    ("httpx/", "httpx"),
-    ("scrapy/", "Scrapy"),
-    ("go-http-client", "Go-http-client"),
-    ("node-fetch", "node-fetch"),
-    ("undici", "undici"),
-    ("axios/", "axios"),
-    ("okhttp/", "okhttp"),
-    ("reqwest/", "reqwest"),
-    ("guzzlehttp", "GuzzleHttp"),
-    ("faraday", "Faraday"),
-    ("libwww-perl", "libwww-perl"),
-    ("java/", "Java"),
-    ("zgrab", "ZGrab"),
-    ("censys", "Censys"),
-    ("shodan", "Shodan"),
-    ("masscan", "Masscan"),
-    ("nuclei", "Nuclei"),
-    ("nmap", "Nmap"),
-];
-
 const AI_REFERRAL_DOMAINS: &[(&str, &str)] = &[
     ("chatgpt.com", "ChatGPT"),
     ("chat.openai.com", "ChatGPT"),
@@ -125,24 +37,12 @@ pub fn classify_request(
         };
     }
 
-    for (needle, canonical) in AI_CRAWLERS {
-        if ua_lower.contains(needle) {
-            return Classification {
-                traffic_kind: TrafficKind::AiCrawler,
-                bot_name: Some((*canonical).to_string()),
-                ai_referral: None,
-            };
-        }
-    }
-
-    for (needle, canonical) in KNOWN_BOTS {
-        if ua_lower.contains(needle) {
-            return Classification {
-                traffic_kind: TrafficKind::Bot,
-                bot_name: Some((*canonical).to_string()),
-                ai_referral: None,
-            };
-        }
+    if let Some((traffic_kind, canonical, _role)) = crate::agents::classify_ua(&ua_lower) {
+        return Classification {
+            traffic_kind,
+            bot_name: Some(canonical),
+            ai_referral: None,
+        };
     }
 
     if ua_lower.contains("bot")

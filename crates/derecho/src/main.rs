@@ -505,7 +505,38 @@ async fn run_hub(cfg: Config, with_local_tailers: bool) -> anyhow::Result<()> {
     {
         derecho::updater::spawn_geoip_auto_updater(gp, asn_path, geo.clone());
     }
-    derecho::updater::spawn_ai_bot_ip_refresher();
+    let catalog_cache_path = if cfg.server.db_path.to_string_lossy() != ":memory:" {
+        Some(
+            cfg.server
+                .db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("agent-catalog.json"),
+        )
+    } else {
+        None
+    };
+    if let Some(ref cache_path) = catalog_cache_path
+        && let Some(ver) = derecho::updater::load_cached_catalog(cache_path)
+    {
+        tracing::info!(version = %ver, "loaded cached agent catalog");
+    }
+    if !cfg.server.custom_agents.is_empty() {
+        match derecho_core::agents::set_config_agents(cfg.server.custom_agents.clone()) {
+            Ok(ver) => tracing::info!(
+                version = %ver,
+                count = cfg.server.custom_agents.len(),
+                "applied custom agent catalog overrides"
+            ),
+            Err(e) => tracing::warn!(error = %e, "failed applying custom agent catalog overrides"),
+        }
+    }
+    derecho::updater::spawn_catalog_and_ip_refresher(
+        cfg.server.auto_update_catalog,
+        cfg.server.catalog_url.clone(),
+        catalog_cache_path,
+    );
 
     let db_pw_hash = store
         .get_kv_setting(derecho_core::auth::KV_ADMIN_PASSWORD_HASH)

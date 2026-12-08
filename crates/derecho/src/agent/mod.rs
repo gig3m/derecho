@@ -145,6 +145,9 @@ pub async fn run_agent(
         if let Err(e) = shipper.sync_bot_ips().await {
             tracing::debug!(error = %e, "AI crawler IP sync deferred");
         }
+        if let Err(e) = shipper.sync_catalog().await {
+            tracing::debug!(error = %e, "agent catalog sync deferred");
+        }
 
         // Poll all configured log sources. Only advance cursor/checkpoint if spool write succeeds.
         // Note: `sync_salt` above runs before every poll pass, so healthy agents always have today's

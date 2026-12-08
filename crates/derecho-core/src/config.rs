@@ -1,3 +1,4 @@
+use crate::agents::AgentEntry;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -114,6 +115,15 @@ pub struct ServerConfig {
     /// Automatically download & hot-reload monthly DB-IP City/ASN Lite `.mmdb` databases when `geoip_db_path` is set.
     #[serde(default = "default_true")]
     pub auto_update_geoip: bool,
+    /// Automatically download & verify the signed agent catalog feed daily on the hub.
+    #[serde(default = "default_true")]
+    pub auto_update_catalog: bool,
+    /// Optional override URL for the signed agent catalog feed (defaults to `https://dl.derecho.dev/catalog.json`).
+    #[serde(default)]
+    pub catalog_url: Option<String>,
+    /// Site-owner custom agent catalog entries layered on top of the active feed/floor catalog.
+    #[serde(default)]
+    pub custom_agents: Vec<AgentEntry>,
 }
 
 fn default_true() -> bool {
@@ -140,6 +150,9 @@ impl Default for ServerConfig {
             webhooks: vec![],
             trusted_proxies: vec![],
             auto_update_geoip: true,
+            auto_update_catalog: true,
+            catalog_url: None,
+            custom_agents: vec![],
         }
     }
 }
@@ -546,6 +559,19 @@ impl Config {
             return Err(ConfigError::Validation(
                 "server.dedup_window_secs must be >= 0".to_string(),
             ));
+        }
+        if let Some(ref url) = self.server.catalog_url {
+            let parsed = url::Url::parse(url).map_err(|e| {
+                ConfigError::Validation(format!("invalid server.catalog_url '{url}': {e}"))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "server.catalog_url '{url}' must be a valid http:// or https:// URL"
+                )));
+            }
+        }
+        for agent in &self.server.custom_agents {
+            agent.validate().map_err(ConfigError::Validation)?;
         }
         if self.mode == Mode::Agent {
             if self.agent.hub_url.trim().is_empty() {

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const SALT_REFRESH_TTL: Duration = Duration::from_secs(300);
 const BOT_IP_REFRESH_TTL: Duration = Duration::from_secs(86_400);
+const CATALOG_REFRESH_TTL: Duration = Duration::from_secs(3_600);
 const SITES_REFRESH_TTL: Duration = Duration::from_secs(60);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -22,6 +23,7 @@ pub struct HubShipper {
     batch_size: usize,
     last_synced: Mutex<HashMap<(String, i32), Instant>>,
     next_bot_ip_sync: Mutex<Option<Instant>>,
+    next_catalog_sync: Mutex<Option<Instant>>,
     next_sites_sync: Mutex<Option<Instant>>,
     last_contact: Mutex<Option<Instant>>,
 }
@@ -40,6 +42,7 @@ impl HubShipper {
             batch_size: cfg.batch_size.max(1),
             last_synced: Mutex::new(HashMap::new()),
             next_bot_ip_sync: Mutex::new(None),
+            next_catalog_sync: Mutex::new(None),
             next_sites_sync: Mutex::new(None),
             last_contact: Mutex::new(None),
         })
@@ -119,6 +122,36 @@ impl HubShipper {
             .lock()
             .expect("bot_ip sync lock poisoned") = Some(next_deadline);
         Ok(())
+    }
+
+    /// Fetch the hub's active agent catalog (`GET /ingest/v1/catalog`) and hot-swap it locally
+    /// so newly published or configured agents reach collectors with no restart or binary upgrade.
+    pub async fn sync_catalog(&self) -> anyhow::Result<Option<String>> {
+        {
+            let guard = self
+                .next_catalog_sync
+                .lock()
+                .expect("catalog sync lock poisoned");
+            if let Some(deadline) = *guard
+                && Instant::now() < deadline
+            {
+                return Ok(None);
+            }
+        }
+        let url = format!("{}/ingest/v1/catalog", self.hub_url);
+        let mut req = self.client.get(&url);
+        if !self.token.is_empty() {
+            req = req.header(AUTHORIZATION, format!("Bearer {}", self.token));
+        }
+        let resp = req.send().await?.error_for_status()?;
+        let body: derecho_core::agents::AgentCatalog = resp.json().await?;
+        let version = derecho_core::agents::replace_feed_catalog(body)
+            .map_err(|e| anyhow::anyhow!("hub returned invalid agent catalog: {e}"))?;
+        *self
+            .next_catalog_sync
+            .lock()
+            .expect("catalog sync lock poisoned") = Some(Instant::now() + CATALOG_REFRESH_TTL);
+        Ok(Some(version))
     }
 
     /// Fetch the hub's merged site catalog (TOML + SQLite DB sites) once per minute so
