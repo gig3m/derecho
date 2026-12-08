@@ -52,10 +52,22 @@ const MAX_FIELD_BYTES: usize = 256;
 const MAX_SEEN_BATCHES: usize = 8_192;
 const SEEN_BATCH_TTL_SECS: i64 = 86_400;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchClaim {
+    /// First caller claimed this `(agent_id, batch_id)` as in-flight; caller must call
+    /// `commit` after successful enqueue or `release` on 503 backpressure.
+    Acquired,
+    /// Another request is currently enqueuing this batch (not yet committed). Return 503 so
+    /// the shipper does not delete its spool if the in-flight request fails with backpressure.
+    InFlight,
+    /// This batch was already committed (enqueued). Safe to return 200 `{accepted:0, dropped:0}`.
+    AlreadyCommitted,
+}
+
 #[derive(Default)]
 struct BatchDedupInner {
-    /// Maps `(agent_id, batch_id)` -> `(claimed_at_ts, generation_seq)`.
-    seen: HashMap<(String, u64), (i64, u64)>,
+    /// Maps `(agent_id, batch_id)` -> `(claimed_at_ts, generation_seq, committed)`.
+    seen: HashMap<(String, u64), (i64, u64, bool)>,
     /// FIFO eviction queue storing `(key, generation_seq)` so stale entries left behind by
     /// `release()` or expired re-claims can never evict a newer active claim.
     order: VecDeque<((String, u64), u64)>,
@@ -71,29 +83,47 @@ pub struct BatchIdDeduper {
 
 impl BatchIdDeduper {
     /// Atomically claim `(agent_id, batch_id)` under a single lock so concurrent duplicate
-    /// submissions cannot both pass admission. Returns `false` if already claimed within TTL.
-    pub fn try_claim(&self, agent_id: &str, batch_id: u64, now_ts: i64) -> bool {
+    /// submissions cannot both pass admission, and an uncommitted in-flight claim is never
+    /// acknowledged as delivered to a concurrent duplicate.
+    pub fn try_claim(&self, agent_id: &str, batch_id: u64, now_ts: i64) -> BatchClaim {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let key = (agent_id.to_string(), batch_id);
-        if let Some((ts, _)) = guard.seen.get(&key).copied() {
+        if let Some((ts, _, committed)) = guard.seen.get(&key).copied() {
             if now_ts.saturating_sub(ts) <= SEEN_BATCH_TTL_SECS {
-                return false;
+                return if committed {
+                    BatchClaim::AlreadyCommitted
+                } else {
+                    BatchClaim::InFlight
+                };
             }
             guard.seen.remove(&key);
         }
         guard.next_seq = guard.next_seq.wrapping_add(1);
         let seq = guard.next_seq;
-        guard.seen.insert(key.clone(), (now_ts, seq));
+        guard.seen.insert(key.clone(), (now_ts, seq, false));
         guard.order.push_back((key, seq));
         while guard.seen.len() > MAX_SEEN_BATCHES || guard.order.len() > MAX_SEEN_BATCHES * 2 {
             let Some((old_key, old_seq)) = guard.order.pop_front() else {
                 break;
             };
-            if guard.seen.get(&old_key).is_some_and(|&(_, s)| s == old_seq) {
+            if guard
+                .seen
+                .get(&old_key)
+                .is_some_and(|&(_, s, _)| s == old_seq)
+            {
                 guard.seen.remove(&old_key);
             }
         }
-        true
+        BatchClaim::Acquired
+    }
+
+    /// Mark an acquired `(agent_id, batch_id)` as committed after enqueue succeeds.
+    pub fn commit(&self, agent_id: &str, batch_id: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (agent_id.to_string(), batch_id);
+        if let Some(entry) = guard.seen.get_mut(&key) {
+            entry.2 = true;
+        }
     }
 
     /// Release a claimed `(agent_id, batch_id)` if downstream enqueue fails (503 backpressure),
@@ -284,14 +314,27 @@ pub async fn handle_batch(
     }
 
     let now = Utc::now().timestamp();
-    if let Some(bid) = payload.batch_id
-        && !batch_dedup.try_claim(&payload.agent_id, bid, now)
-    {
-        return Json(BatchAck {
-            accepted: 0,
-            dropped: 0,
-        })
-        .into_response();
+    if let Some(bid) = payload.batch_id {
+        match batch_dedup.try_claim(&payload.agent_id, bid, now) {
+            BatchClaim::Acquired => {}
+            BatchClaim::AlreadyCommitted => {
+                return Json(BatchAck {
+                    accepted: 0,
+                    dropped: 0,
+                })
+                .into_response();
+            }
+            BatchClaim::InFlight => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(BatchAck {
+                        accepted: 0,
+                        dropped: total_in.max(1),
+                    }),
+                )
+                    .into_response();
+            }
+        }
     }
 
     // Drop events for unconfigured site IDs so rogue/misconfigured agents cannot pollute storage.
@@ -379,6 +422,9 @@ pub async fn handle_batch(
             }),
         )
             .into_response();
+    }
+    if let Some(bid) = payload.batch_id {
+        batch_dedup.commit(&payload.agent_id, bid);
     }
 
     for hit in goal_hits {
@@ -791,18 +837,38 @@ mod tests {
                 d.try_claim("agent-1", 42, 1_700_000_000)
             }));
         }
-        let admitted: usize = handles
+        let claims: Vec<BatchClaim> = handles
             .into_iter()
             .map(|h| h.join().expect("thread joined"))
-            .filter(|&ok| ok)
+            .collect();
+        let acquired = claims
+            .iter()
+            .filter(|&&c| c == BatchClaim::Acquired)
+            .count();
+        let in_flight = claims
+            .iter()
+            .filter(|&&c| c == BatchClaim::InFlight)
             .count();
         assert_eq!(
-            admitted, 1,
+            acquired, 1,
             "exactly one concurrent caller may claim a batch_id"
+        );
+        assert_eq!(
+            in_flight, 1,
+            "concurrent duplicate while uncommitted must see InFlight (503), not AlreadyCommitted"
         );
 
         // Releasing a failed enqueue allows retry to succeed.
         deduper.release("agent-1", 42);
-        assert!(deduper.try_claim("agent-1", 42, 1_700_000_001));
+        assert_eq!(
+            deduper.try_claim("agent-1", 42, 1_700_000_001),
+            BatchClaim::Acquired
+        );
+        // Once committed, duplicates receive AlreadyCommitted (200 idempotent ACK).
+        deduper.commit("agent-1", 42);
+        assert_eq!(
+            deduper.try_claim("agent-1", 42, 1_700_000_002),
+            BatchClaim::AlreadyCommitted
+        );
     }
 }
