@@ -25,6 +25,38 @@
     });
   }
 
+  // 1b. Borderless three-dot action menu (header kebab)
+  document.querySelectorAll(".kebab-wrap").forEach((wrap) => {
+    const trigger = wrap.querySelector(".kebab-trigger");
+    const flyout = wrap.querySelector(".kebab-flyout");
+    if (!trigger || !flyout) return;
+    const setOpen = (open) => {
+      trigger.setAttribute("aria-expanded", open ? "true" : "false");
+      flyout.hidden = !open;
+    };
+    trigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setOpen(flyout.hidden);
+    });
+    flyout.addEventListener("click", (e) => {
+      if (e.target.closest(".kebab-item")) setOpen(false);
+    });
+    document.addEventListener("click", (e) => {
+      if (!flyout.hidden && !wrap.contains(e.target)) setOpen(false);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !flyout.hidden) {
+        setOpen(false);
+        trigger.focus();
+      }
+    });
+    wrap.addEventListener("focusout", (e) => {
+      if (!flyout.hidden && e.relatedTarget && !wrap.contains(e.relatedTarget)) {
+        setOpen(false);
+      }
+    });
+  });
+
   // 2. Site switcher (preserves active KPI slice page if on /sites/{id}/{slice})
   const siteSelect = document.getElementById("site-select");
   if (siteSelect) {
@@ -215,6 +247,65 @@
     return Math.floor(d.getTime() / 1000);
   }
 
+  function traceMonotoneSpline(ctx, coords) {
+    const n = coords.length;
+    if (n === 0) return;
+    ctx.moveTo(coords[0][0], coords[0][1]);
+    if (n === 1) return;
+    if (n === 2) {
+      ctx.lineTo(coords[1][0], coords[1][1]);
+      return;
+    }
+    const dx = new Array(n - 1);
+    const dy = new Array(n - 1);
+    const slopes = new Array(n - 1);
+    for (let i = 0; i < n - 1; i++) {
+      dx[i] = coords[i + 1][0] - coords[i][0];
+      dy[i] = coords[i + 1][1] - coords[i][1];
+      slopes[i] = dx[i] !== 0 ? dy[i] / dx[i] : 0;
+    }
+    const tangents = new Array(n);
+    tangents[0] = slopes[0] === 0 ? 0 : slopes[0];
+    tangents[n - 1] = slopes[n - 2] === 0 ? 0 : slopes[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      if (slopes[i - 1] * slopes[i] <= 0) {
+        tangents[i] = 0;
+      } else {
+        const w1 = dx[i - 1] + 2 * dx[i];
+        const w2 = 2 * dx[i - 1] + dx[i];
+        tangents[i] = (w1 + w2) / (w1 / slopes[i - 1] + w2 / slopes[i]);
+      }
+    }
+    for (let i = 0; i < n - 1; i++) {
+      if (slopes[i] === 0) {
+        tangents[i] = 0;
+        tangents[i + 1] = 0;
+      } else {
+        const a = tangents[i] / slopes[i];
+        const b = tangents[i + 1] / slopes[i];
+        const h = Math.hypot(a, b);
+        if (h > 3) {
+          const t = 3 / h;
+          tangents[i] = t * a * slopes[i];
+          tangents[i + 1] = t * b * slopes[i];
+        }
+      }
+    }
+    for (let i = 0; i < n - 1; i++) {
+      const [x0, y0] = coords[i];
+      const [x1, y1] = coords[i + 1];
+      const seg = dx[i] / 3;
+      ctx.bezierCurveTo(
+        x0 + seg,
+        y0 + tangents[i] * seg,
+        x1 - seg,
+        y1 - tangents[i + 1] * seg,
+        x1,
+        y1
+      );
+    }
+  }
+
   function densifySeries(rawPoints, hours) {
     if (!Array.isArray(rawPoints) || !rawPoints.length) return [];
     const spanHours = Number(hours) || 24;
@@ -225,20 +316,21 @@
     }
     const anchorSec = Math.max(nowSec, maxTs);
 
-    if (spanHours <= 48) {
-      const endHour = Math.floor(anchorSec / 3600) * 3600;
-      const startHour = endHour - spanHours * 3600;
-      const byHour = new Map();
+    if (spanHours <= 720) {
+      const step = spanHours <= 168 ? 3600 : 6 * 3600;
+      const endBucket = Math.floor(anchorSec / step) * step;
+      const startBucket = endBucket - spanHours * 3600;
+      const byBucket = new Map();
       for (const pt of rawPoints) {
-        const h = Math.floor(pt.hour_ts / 3600) * 3600;
-        const prev = byHour.get(h);
+        const b = Math.floor(pt.hour_ts / step) * step;
+        const prev = byBucket.get(b);
         if (prev) {
           prev.pageviews = (prev.pageviews || 0) + (pt.pageviews || 0);
           prev.ai_crawler_hits = (prev.ai_crawler_hits || 0) + (pt.ai_crawler_hits || 0);
           prev.bot_hits = (prev.bot_hits || 0) + (pt.bot_hits || 0);
         } else {
-          byHour.set(h, {
-            hour_ts: h,
+          byBucket.set(b, {
+            hour_ts: b,
             pageviews: pt.pageviews || 0,
             ai_crawler_hits: pt.ai_crawler_hits || 0,
             bot_hits: pt.bot_hits || 0,
@@ -246,8 +338,8 @@
         }
       }
       const dense = [];
-      for (let h = startHour; h <= endHour; h += 3600) {
-        dense.push(byHour.get(h) || { hour_ts: h, pageviews: 0, ai_crawler_hits: 0, bot_hits: 0 });
+      for (let b = startBucket; b <= endBucket; b += step) {
+        dense.push(byBucket.get(b) || { hour_ts: b, pageviews: 0, ai_crawler_hits: 0, bot_hits: 0 });
       }
       return dense;
     }
@@ -327,13 +419,12 @@
         pts.length === 1 ? pad.left + cw / 2 : pad.left + (cw * i) / (pts.length - 1);
 
       const draw = (key, stroke, fill) => {
+        const coords = pts.map((pt, idx) => [
+          xPos(idx),
+          pad.top + ch - ((pt[key] || 0) / maxVal) * ch,
+        ]);
         ctx.beginPath();
-        pts.forEach((pt, idx) => {
-          const x = xPos(idx);
-          const y = pad.top + ch - ((pt[key] || 0) / maxVal) * ch;
-          if (idx === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
+        traceMonotoneSpline(ctx, coords);
         ctx.strokeStyle = stroke;
         ctx.lineWidth = 1.75;
         ctx.lineJoin = "round";
@@ -369,7 +460,8 @@
   const tooltip = document.getElementById("chart-tooltip");
   if (!canvas) return;
   const chartHours = Number(canvas.dataset.hours || "24") || 24;
-  const isDaily = chartHours > 48;
+  const isDailyAxis = chartHours > 48;
+  const isDailyTip = chartHours > 720;
   const data = densifySeries(JSON.parse(canvas.dataset.series || "[]"), chartHours);
   if (!data.length) return;
 
@@ -377,7 +469,7 @@
     typeof Intl !== "undefined" && Intl.DateTimeFormat
       ? new Intl.DateTimeFormat(
           undefined,
-          isDaily
+          isDailyAxis
             ? { month: "short", day: "numeric" }
             : { hour: "2-digit", minute: "2-digit", hour12: false }
         )
@@ -386,7 +478,7 @@
     typeof Intl !== "undefined" && Intl.DateTimeFormat
       ? new Intl.DateTimeFormat(
           undefined,
-          isDaily
+          isDailyTip
             ? { month: "short", day: "numeric", year: "numeric" }
             : {
                 month: "short",
@@ -468,13 +560,12 @@
     }
 
     const drawSeries = (key, stroke, fill) => {
+      const coords = data.map((pt, idx) => [
+        xFor(idx),
+        pad.top + ch - ((pt[key] || 0) / maxVal) * ch,
+      ]);
       ctx.beginPath();
-      data.forEach((pt, idx) => {
-        const x = xFor(idx);
-        const y = pad.top + ch - ((pt[key] || 0) / maxVal) * ch;
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+      traceMonotoneSpline(ctx, coords);
       ctx.strokeStyle = stroke;
       ctx.lineWidth = 2;
       ctx.lineJoin = "round";

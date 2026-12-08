@@ -33,7 +33,6 @@
         </svg>
       </div>
       <a href="/?hours={{ hours }}" class="nav-link">Overview</a>
-      <a href="/settings?site={{ site_id }}#site-{{ site_id }}" class="nav-link">Settings</a>
       {% if !is_log_only && report.live_visitors > 0 %}
       <span class="live-pill" title="Active browser-verified visitors in the last 5 minutes">
         <span class="status-dot" aria-hidden="true"></span>{{ report.live_visitors }} online
@@ -47,21 +46,23 @@
         <a href="{{ self.url_hours(720) }}" class="{% if hours == 720 %}active{% endif %}">30d</a>
         <a href="{{ self.url_hours(2160) }}" class="{% if hours == 2160 %}active{% endif %}">90d</a>
       </nav>
-      <button id="theme-toggle" class="icon-btn" type="button" title="Toggle color theme" aria-label="Toggle color theme">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-        </svg>
-      </button>
-      {% if has_auth %}
-      <a href="/logout" class="signout-link">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
-          <polyline points="16 17 21 12 16 7"></polyline>
-          <line x1="21" y1="12" x2="9" y2="12"></line>
-        </svg>
-        <span>Sign out</span>
-      </a>
-      {% endif %}
+      <div class="kebab-wrap">
+        <button class="kebab-trigger" type="button" aria-label="More actions" aria-controls="topbar-actions-panel" aria-expanded="false" title="More actions">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <circle cx="12" cy="5" r="1.75"></circle>
+            <circle cx="12" cy="12" r="1.75"></circle>
+            <circle cx="12" cy="19" r="1.75"></circle>
+          </svg>
+        </button>
+        <div id="topbar-actions-panel" class="kebab-flyout" hidden>
+          <a href="/settings?site={{ site_id }}#site-{{ site_id }}" class="kebab-item">Settings</a>
+          <button id="theme-toggle" class="kebab-item" type="button">Toggle theme</button>
+          {% if has_auth %}
+          <div class="kebab-divider"></div>
+          <a href="/logout" class="kebab-item kebab-danger">Sign out</a>
+          {% endif %}
+        </div>
+      </div>
     </div>
   </header>
 
@@ -81,6 +82,37 @@
       <span class="cap-badge cap-server">Logs only</span>
       <span>Showing log requests — no browser script (<code class="mono">d.js</code>) beacons received in this window. Add <code class="mono">d.js</code> for verified Pageviews, Visitors, and Sessions.</span>
     </div>
+    {% endif %}
+
+    {% let readers_total = report.audience.people + report.audience.assistants + report.audience.crawlers %}
+    {% if readers_total > 0 %}
+    <section class="briefing-panel" aria-label="Audience and notable changes">
+      <div class="briefing-head">
+        <span class="briefing-title">Who read the site</span>
+        <span class="muted mono">{% if report.audience.junk > 0 %}{{ report.audience.junk }} junk filtered{% else %}{{ readers_total }} reads{% endif %}</span>
+      </div>
+      <div class="audience-bar" role="img" aria-label="People {{ report.audience.people }}, Assistants {{ report.audience.assistants }}, Crawlers {{ report.audience.crawlers }}">
+        {% if report.audience.people > 0 %}<span class="aud-seg aud-people" style="flex-grow: {{ report.audience.people }}"></span>{% endif %}
+        {% if report.audience.assistants > 0 %}<span class="aud-seg aud-assistants" style="flex-grow: {{ report.audience.assistants }}"></span>{% endif %}
+        {% if report.audience.crawlers > 0 %}<span class="aud-seg aud-crawlers" style="flex-grow: {{ report.audience.crawlers }}"></span>{% endif %}
+      </div>
+      <div class="audience-legend">
+        <span><span class="swatch human"></span>People <strong>{{ report.audience.people }}</strong></span>
+        <span><span class="swatch aud-ok"></span>Assistants <strong>{{ report.audience.assistants }}</strong></span>
+        <span><span class="swatch ai"></span>Crawlers <strong>{{ report.audience.crawlers }}</strong></span>
+      </div>
+      {% if !report.changes.is_empty() %}
+      <div class="briefing-changes">
+        {% for c in report.changes %}
+        <div class="change-row">
+          <span class="change-dir {% if c.direction == "up" %}delta-up{% else if c.direction == "down" %}delta-down{% else %}muted{% endif %}">{% if c.direction == "up" %}&#8599;{% else if c.direction == "down" %}&#8600;{% else %}&mdash;{% endif %}</span>
+          <span class="change-headline">{{ c.headline }}</span>
+          {% if !c.detail.is_empty() %}<span class="muted">· {{ c.detail }}</span>{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </section>
     {% endif %}
 
     <section class="stage" aria-label="Traffic overview">
