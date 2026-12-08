@@ -480,6 +480,44 @@
     </section>
     {% endif %}
 
+    {% if !report.funnels.is_empty() %}
+    <section class="block" style="margin-bottom: 28px" aria-label="Funnels">
+      <h2>Funnels</h2>
+      {% for f in report.funnels %}
+      <div style="margin-bottom: 18px">
+        <div class="section-head" style="margin-bottom: 8px">
+          <strong>{{ f.name }}</strong>
+          <span class="mono {% if f.overall_conversion_pct > 0.0 %}delta-up{% else %}muted{% endif %}">{{ f.format_overall_rate() }} overall</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Step</th>
+                <th>Trigger</th>
+                <th class="num">Visitors</th>
+                <th class="num">Conv.</th>
+                <th class="num">Drop-off</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for step in f.steps %}
+              <tr>
+                <td>{{ loop.index }}. {{ step.label }}</td>
+                <td class="mono muted">{% if step.kind == "event" %}event: {% endif %}{{ step.target }}</td>
+                <td class="num">{{ self.num(step.visitors) }}</td>
+                <td class="num {% if step.visitors > 0 %}delta-up{% else %}muted{% endif %}">{{ step.format_rate() }}</td>
+                <td class="num muted">{% if loop.first %}&mdash;{% else %}-{{ step.format_dropoff() }}{% endif %}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      {% endfor %}
+    </section>
+    {% endif %}
+
     {% if !report.campaigns.is_empty() %}
     <section class="block" style="margin-bottom: 28px">
       <h2>Campaigns (UTM)</h2>

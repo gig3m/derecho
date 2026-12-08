@@ -10,10 +10,10 @@ use derecho_core::auth::{
 };
 use derecho_core::client::extract_client_ip;
 use derecho_core::storage::query::{
-    RecentEvent, ReportFilter, SiteReport, query_ai_crawlers_slice, query_ai_referrals_slice,
-    query_fleet_overview, query_goals, query_recent_events_page, query_requests_slice,
-    query_site_report_auto, query_site_report_filtered, query_visitors_timeseries,
-    site_has_browser_data,
+    FunnelConfig, RecentEvent, ReportFilter, SiteReport, query_ai_crawlers_slice,
+    query_ai_referrals_slice, query_fleet_overview, query_goals, query_recent_events_page,
+    query_requests_slice, query_site_report_auto_with_funnels, query_site_report_filtered,
+    query_visitors_timeseries, site_has_browser_data,
 };
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -1371,6 +1371,18 @@ pub async fn handle_dashboard(
         .site_by_id(&site_id)
         .map(|s| s.goals)
         .unwrap_or_default();
+    let toml_funnels: Vec<FunnelConfig> = state
+        .config
+        .sites
+        .iter()
+        .find(|s| s.id == site_id)
+        .map(|s| {
+            s.funnels
+                .iter()
+                .filter_map(|f| f.to_query_config())
+                .collect()
+        })
+        .unwrap_or_default();
     let store = state.store.clone();
     let q_site = site_id.clone();
     let q_explicit_activity = explicit_activity.clone();
@@ -1381,7 +1393,7 @@ pub async fn handle_dashboard(
         let is_log_only = !has_js && !probe_has_djs;
         let mut effective_filter = q_filter;
         effective_filter.verified_only = !is_log_only;
-        let report = query_site_report_auto(
+        let report = query_site_report_auto_with_funnels(
             &conn,
             &q_site,
             from_ts,
@@ -1389,6 +1401,7 @@ pub async fn handle_dashboard(
             20,
             &effective_filter,
             &site_goals,
+            &toml_funnels,
         )?;
         let activity_filter = q_explicit_activity.unwrap_or_else(|| {
             if is_log_only {

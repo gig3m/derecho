@@ -47,6 +47,7 @@ async fn e2e_agent_tails_caddy_log_ships_zstd_batch_and_dedups_with_js_beacon() 
                 event: Some("signup".into()),
             },
         ],
+        funnels: vec![],
     }];
 
     let store = Arc::new(
@@ -485,6 +486,7 @@ async fn e2e_agent_tails_caddy_log_ships_zstd_batch_and_dedups_with_js_beacon() 
             domains: vec!["example.com".into()],
             ignore_paths: vec![],
             goals: vec![],
+            funnels: vec![],
         }],
         ..Default::default()
     };

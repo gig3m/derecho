@@ -54,6 +54,16 @@ ignore_paths = ["/healthz", "/metrics", "/robots.txt", "/favicon.ico", "/_d.js",
   name = "Pricing visit"
   path = "/pricing"
 
+  # Ordered multi-step funnels (each step matches either `path` or `event`)
+  # [[sites.funnels]]
+  # name = "Signup Flow"
+  #   [[sites.funnels.steps]]
+  #   label = "Pricing"
+  #   path = "/pricing"
+  #   [[sites.funnels.steps]]
+  #   label = "Signup"
+  #   event = "signup"
+
 [agent]
 agent_id = "web-01"
 hub_url = "https://analytics.example.com"

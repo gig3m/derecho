@@ -178,6 +178,7 @@ impl HubShipper {
                 domains: s.domains,
                 ignore_paths: s.ignore_paths,
                 goals: vec![],
+                funnels: vec![],
             })
             .collect();
         Ok(Some(sites))

@@ -157,6 +157,7 @@ async fn main() -> anyhow::Result<()> {
         domains: vec!["sim.example.com".into()],
         ignore_paths: vec!["/healthz".into()],
         goals: vec![],
+        funnels: vec![],
     }];
 
     // Write server config & spawn real `derecho server` child process.

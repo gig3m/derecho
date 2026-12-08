@@ -49,6 +49,7 @@ impl ManagedSite {
             domains: self.domains.clone(),
             ignore_paths: self.ignore_paths.clone(),
             goals: self.goals.iter().map(ManagedGoal::to_goal_config).collect(),
+            funnels: vec![],
         }
     }
 }
@@ -891,6 +892,7 @@ mod tests {
                     event: Some("signup".into()),
                     path: None,
                 }],
+                funnels: vec![],
             }],
             ..Default::default()
         };

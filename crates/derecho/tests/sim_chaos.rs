@@ -119,12 +119,14 @@ async fn sim_multi_agent_load_balanced_and_multi_site() {
             domains: vec!["app.example.com".into()],
             ignore_paths: vec!["/healthz".into()],
             goals: vec![],
+            funnels: vec![],
         },
         SiteConfig {
             id: "blog".into(),
             domains: vec!["blog.example.com".into()],
             ignore_paths: vec!["/healthz".into()],
             goals: vec![],
+            funnels: vec![],
         },
     ];
 
@@ -291,6 +293,7 @@ async fn sim_log_rotation_over_poll_cap_zero_loss() {
         domains: vec!["example.com".into()],
         ignore_paths: vec![],
         goals: vec![],
+        funnels: vec![],
     }];
     let (addr, _store, server_task) = spawn_test_hub(db_path, "127.0.0.1:0", sites.clone()).await;
     let base_url = format!("http://{addr}");
@@ -378,6 +381,7 @@ async fn sim_hub_outage_spool_recovery() {
         domains: vec!["example.com".into()],
         ignore_paths: vec![],
         goals: vec![],
+        funnels: vec![],
     }];
 
     // 1. Start hub #1 and agent.

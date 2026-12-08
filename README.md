@@ -145,7 +145,8 @@ Existing TOML users who want to move sites, goals, and webhooks into SQLite can 
 
 ## Goals, Webhooks & Auto-Updates
 
-- **Goals:** Match either custom JS events (`event = "signup"`) or path prefixes (`path = "/pricing"`), defined in `server.toml` or added live via MCP / `/settings`.
+- **Goals & Funnels:** Match either custom JS events (`event = "signup"`) or path prefixes (`path = "/pricing"`), defined in `server.toml` (`[[sites.goals]]`, `[[sites.funnels]]`) or added live via MCP / `/settings`.
+- **Open-core boundary:** Single-player analytics (including goals, ordered funnels, briefing splits, AI crawlers, and the 14-tool MCP server) live in this AGPL-3.0 binary. [Derecho Cloud](https://app.derecho.dev/register) (Private Beta) runs the same core engine as a managed multi-tenant service with team workspaces, passphrase-protected share links, scheduled email digests, and extended retention.
 - **Webhooks:** Non-blocking per-endpoint workers for `goal_hit`, `agent_offline`, `agent_recovered`, and `5xx_spike`. Discord webhook URLs auto-format as color-coded rich embeds; generic endpoints receive JSON with `X-Derecho-Signature: sha256=<hex>`.
 - **Auto-updating enrichment:** With `auto_update_geoip = true` (default), `derecho` checks DB-IP City Lite & ASN Lite monthly, validates with `open_mmap`, and hot-swaps in memory with zero restart. Official OpenAI & Perplexity IP feeds refresh daily and sync to agents via `GET /ingest/v1/bot-ips`.
 

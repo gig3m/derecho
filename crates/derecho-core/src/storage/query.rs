@@ -371,11 +371,27 @@ pub struct FunnelStepStat {
     pub dropoff_pct: f64,
 }
 
+impl FunnelStepStat {
+    pub fn format_rate(&self) -> String {
+        format!("{:.1}%", self.conversion_rate_pct)
+    }
+
+    pub fn format_dropoff(&self) -> String {
+        format!("{:.1}%", self.dropoff_pct)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunnelStat {
     pub name: String,
     pub steps: Vec<FunnelStepStat>,
     pub overall_conversion_pct: f64,
+}
+
+impl FunnelStat {
+    pub fn format_overall_rate(&self) -> String {
+        format!("{:.1}%", self.overall_conversion_pct)
+    }
 }
 
 /// Returns true when an AI bot name represents an interactive user-triggered assistant
@@ -2097,6 +2113,25 @@ fn compute_change_findings(
 /// automatically enables `verified_only` when browser beacon data exists in `[from_ts, to_ts]`
 /// (falling back to all views for logs-only sites) and evaluates configured goals under the
 /// same effective filter so both surfaces stay 1-for-1 identical.
+/// Merge TOML-configured funnels with DB-stored funnels (TOML wins on name collision).
+pub fn merge_funnel_configs(
+    toml_funnels: &[FunnelConfig],
+    db_funnels: Vec<FunnelConfig>,
+) -> Vec<FunnelConfig> {
+    if toml_funnels.is_empty() {
+        return db_funnels;
+    }
+    let mut merged: Vec<FunnelConfig> = toml_funnels.to_vec();
+    let names: std::collections::HashSet<&str> =
+        toml_funnels.iter().map(|f| f.name.as_str()).collect();
+    for f in db_funnels {
+        if !names.contains(f.name.as_str()) {
+            merged.push(f);
+        }
+    }
+    merged
+}
+
 pub fn query_site_report_auto(
     conn: &Connection,
     site_id: &str,
@@ -2105,6 +2140,20 @@ pub fn query_site_report_auto(
     limit: usize,
     filter: &ReportFilter,
     goals: &[GoalConfig],
+) -> rusqlite::Result<SiteReport> {
+    query_site_report_auto_with_funnels(conn, site_id, from_ts, to_ts, limit, filter, goals, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn query_site_report_auto_with_funnels(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    limit: usize,
+    filter: &ReportFilter,
+    goals: &[GoalConfig],
+    extra_funnels: &[FunnelConfig],
 ) -> rusqlite::Result<SiteReport> {
     let mut effective = filter.clone();
     effective.verified_only = site_has_browser_data(conn, site_id, from_ts, to_ts)?;
@@ -2125,7 +2174,8 @@ pub fn query_site_report_auto(
         report.changes = compute_change_findings(conn, site_id, from_ts, to_ts, &report)?;
     }
     report.annotations = query_annotations(conn, site_id, from_ts, to_ts)?;
-    let funnel_configs = query_site_funnels_config(conn, site_id)?;
+    let db_funnels = query_site_funnels_config(conn, site_id)?;
+    let funnel_configs = merge_funnel_configs(extra_funnels, db_funnels);
     if !funnel_configs.is_empty() {
         report.funnels = query_funnels(conn, site_id, &funnel_configs, from_ts, to_ts, &effective)?;
     }

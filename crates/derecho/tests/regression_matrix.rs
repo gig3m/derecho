@@ -758,6 +758,7 @@ async fn regression_8_exact_hour_uniques_salt_persistence_and_origin_guard() {
         domains: vec!["myblog.example.com".into()],
         ignore_paths: vec![],
         goals: vec![],
+        funnels: vec![],
     }];
     let (base, store, handle, _dir) = spawn_test_hub(cfg).await;
     let client = reqwest::Client::new();
@@ -912,6 +913,7 @@ async fn regression_9_overview_hybrid_badge_and_kpi_slice_pages() {
         domains: vec!["myblog.example.com".into()],
         ignore_paths: vec![],
         goals: vec![],
+        funnels: vec![],
     }];
     let (base, store, handle, _dir) = spawn_test_hub(cfg).await;
     let client = reqwest::Client::new();

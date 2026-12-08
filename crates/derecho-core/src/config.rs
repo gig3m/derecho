@@ -55,6 +55,7 @@ fn default_sites() -> Vec<SiteConfig> {
         domains: vec![],
         ignore_paths: default_ignore_paths(),
         goals: vec![],
+        funnels: vec![],
     }]
 }
 
@@ -235,6 +236,67 @@ impl WebhookConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SiteFunnelStepConfig {
+    /// Human-readable label shown for this funnel step (e.g., "Pricing").
+    pub label: String,
+    /// Optional page path match (exact match, or prefix match when ending with `*`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Optional custom event name match (fired via `window.derecho("event_name")`).
+    #[serde(default)]
+    pub event: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SiteFunnelConfig {
+    /// Human-readable funnel name (e.g., "Signup Flow").
+    pub name: String,
+    /// Ordered steps visitors must complete in sequence within the reporting window.
+    #[serde(default)]
+    pub steps: Vec<SiteFunnelStepConfig>,
+}
+
+impl SiteFunnelConfig {
+    /// Convert TOML funnel config into the query engine's `FunnelConfig` format.
+    pub fn to_query_config(&self) -> Option<crate::storage::query::FunnelConfig> {
+        let steps: Vec<crate::storage::query::FunnelStepConfig> = self
+            .steps
+            .iter()
+            .filter_map(|s| {
+                let (kind, target) = if let Some(ref ev) = s.event {
+                    ("event".to_string(), ev.trim().to_string())
+                } else {
+                    let p = s.path.as_deref()?;
+                    ("page".to_string(), p.trim().to_string())
+                };
+                if target.is_empty() {
+                    return None;
+                }
+                let label = if s.label.trim().is_empty() {
+                    target.clone()
+                } else {
+                    s.label.trim().to_string()
+                };
+                Some(crate::storage::query::FunnelStepConfig {
+                    label,
+                    kind,
+                    target,
+                })
+            })
+            .collect();
+        if steps.len() < 2 || self.name.trim().is_empty() {
+            return None;
+        }
+        Some(crate::storage::query::FunnelConfig {
+            name: self.name.trim().to_string(),
+            steps,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
@@ -245,6 +307,8 @@ pub struct SiteConfig {
     pub ignore_paths: Vec<String>,
     #[serde(default)]
     pub goals: Vec<GoalConfig>,
+    #[serde(default)]
+    pub funnels: Vec<SiteFunnelConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +462,54 @@ impl Config {
                     )));
                 }
             }
+            for funnel in &site.funnels {
+                if funnel.name.trim().is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "funnel name cannot be empty on site '{}'",
+                        site.id
+                    )));
+                }
+                if funnel.steps.len() < 2 {
+                    return Err(ConfigError::Validation(format!(
+                        "funnel '{}' on site '{}' must have at least 2 steps",
+                        funnel.name, site.id
+                    )));
+                }
+                for (idx, step) in funnel.steps.iter().enumerate() {
+                    let has_path = match &step.path {
+                        Some(p) if p.trim().is_empty() => {
+                            return Err(ConfigError::Validation(format!(
+                                "funnel '{}' step {} on site '{}' has an empty path",
+                                funnel.name,
+                                idx + 1,
+                                site.id
+                            )));
+                        }
+                        Some(_) => true,
+                        None => false,
+                    };
+                    let has_event = match &step.event {
+                        Some(e) if e.trim().is_empty() => {
+                            return Err(ConfigError::Validation(format!(
+                                "funnel '{}' step {} on site '{}' has an empty event",
+                                funnel.name,
+                                idx + 1,
+                                site.id
+                            )));
+                        }
+                        Some(_) => true,
+                        None => false,
+                    };
+                    if has_path == has_event {
+                        return Err(ConfigError::Validation(format!(
+                            "funnel '{}' step {} on site '{}' must set exactly one of path or event",
+                            funnel.name,
+                            idx + 1,
+                            site.id
+                        )));
+                    }
+                }
+            }
         }
         for wh in &self.server.webhooks {
             let parsed = url::Url::parse(&wh.url).map_err(|e| {
@@ -545,9 +657,67 @@ mod tests {
             domains: vec!["Blog.Example.com".into()],
             ignore_paths: vec![],
             goals: vec![],
+            funnels: vec![],
         });
         assert_eq!(cfg.site_for_host("blog.example.com:443", "default"), "blog");
         assert_eq!(cfg.site_for_host("unknown.test", "default"), "default");
+    }
+
+    #[test]
+    fn funnel_config_validation_and_conversion() {
+        let valid_toml = r#"
+mode = "standalone"
+
+[[sites]]
+id = "app"
+  [[sites.funnels]]
+  name = "Signup Flow"
+    [[sites.funnels.steps]]
+    label = "Pricing"
+    path = "/pricing"
+    [[sites.funnels.steps]]
+    label = "Signup"
+    event = "signup"
+"#;
+        let cfg: Config = toml::from_str(valid_toml).unwrap();
+        cfg.validate().unwrap();
+        let q = cfg.sites[0].funnels[0].to_query_config().unwrap();
+        assert_eq!(q.name, "Signup Flow");
+        assert_eq!(q.steps.len(), 2);
+        assert_eq!(q.steps[0].kind, "page");
+        assert_eq!(q.steps[1].kind, "event");
+
+        // Rejects fewer than 2 steps
+        let one_step = r#"
+mode = "standalone"
+[[sites]]
+id = "app"
+  [[sites.funnels]]
+  name = "Too Short"
+    [[sites.funnels.steps]]
+    label = "Only One"
+    path = "/"
+"#;
+        let bad: Config = toml::from_str(one_step).unwrap();
+        assert!(bad.validate().is_err());
+
+        // Rejects step setting both path and event
+        let both = r#"
+mode = "standalone"
+[[sites]]
+id = "app"
+  [[sites.funnels]]
+  name = "Ambiguous"
+    [[sites.funnels.steps]]
+    label = "Step 1"
+    path = "/"
+    event = "click"
+    [[sites.funnels.steps]]
+    label = "Step 2"
+    path = "/done"
+"#;
+        let bad2: Config = toml::from_str(both).unwrap();
+        assert!(bad2.validate().is_err());
     }
 
     #[test]

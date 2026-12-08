@@ -615,6 +615,34 @@ pub async fn handle_mcp(
                                 report.overview.unique_visitors,
                             )?;
                         }
+                        let toml_funnels: Vec<derecho_core::storage::query::FunnelConfig> = state
+                            .config
+                            .sites
+                            .iter()
+                            .find(|s| s.id == site)
+                            .map(|s| {
+                                s.funnels
+                                    .iter()
+                                    .filter_map(|f| f.to_query_config())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let db_funnels =
+                            derecho_core::storage::query::query_site_funnels_config(&conn, site)?;
+                        let funnel_configs = derecho_core::storage::query::merge_funnel_configs(
+                            &toml_funnels,
+                            db_funnels,
+                        );
+                        if !funnel_configs.is_empty() {
+                            report.funnels = derecho_core::storage::query::query_funnels(
+                                &conn,
+                                site,
+                                &funnel_configs,
+                                report.overview.from_ts,
+                                report.overview.to_ts,
+                                &filter,
+                            )?;
+                        }
                         Ok(serde_json::to_value(report)?)
                     }
                     "get_recent_hits" => {
