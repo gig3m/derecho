@@ -187,6 +187,7 @@ fn sanitize_batch_event(ev: &mut derecho_core::wire::IngestEvent) {
         ev.signature = Some(derecho_core::wire::SignatureStatus::Unverified);
         ev.signature_evidence = None;
     }
+    derecho_core::logparse::reclassify_server_noise_event(ev);
 }
 
 #[derive(Debug, Deserialize)]

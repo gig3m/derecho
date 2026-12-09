@@ -42,6 +42,27 @@ const MACHINE_EXTENSIONS: &[&str] = &[
     ".tar",
     ".gz",
     ".log",
+    ".env",
+    ".yml",
+    ".yaml",
+    ".tfvars",
+    ".tfstate",
+    ".config",
+    ".ini",
+    ".conf",
+    ".cfg",
+    ".toml",
+    ".properties",
+    ".pem",
+    ".key",
+    ".crt",
+    ".p12",
+    ".pfx",
+    ".sqlite",
+    ".db",
+    ".dump",
+    ".dist",
+    ".inc",
     "~",
 ];
 
@@ -54,6 +75,11 @@ const NOISE_EXACT_PATHS: &[&str] = &[
     "/security.txt",
     "/wp-login.php",
     "/xmlrpc.php",
+    "/wp-json",
+    "/telescope",
+    "/actuator",
+    "/server-status",
+    "/server-info",
     "/up",
     "/health",
     "/healthz",
@@ -72,8 +98,15 @@ const NOISE_PATH_PREFIXES: &[&str] = &[
     "/wp-admin/",
     "/wp-includes/",
     "/wp-content/",
+    "/wp-json/",
     "/phpmyadmin",
     "/livewire/",
+    "/telescope/",
+    "/actuator/",
+    "/_ignition/",
+    "/cgi-bin/",
+    "/vendor/phpunit/",
+    "/userfiles/",
     "/_next/static/",
     "/_next/image",
     "/_next/data/",
@@ -413,6 +446,26 @@ pub fn is_human_noise_path(clean_path: &str) -> bool {
             .any(|sub| path_lower.contains(sub))
 }
 
+/// Reclassify server-only `Human` events targeting machine/scanner probe paths into
+/// `TrafficKind::Bot` (`ScannerProbe`) at the hub/Cloud boundary so older remote agents
+/// cannot pollute People metrics on catch-all/SPA origins returning HTTP 200.
+pub fn reclassify_server_noise_event(ev: &mut crate::wire::IngestEvent) {
+    if ev.source == crate::wire::EventSource::Server
+        && ev.traffic_kind == crate::wire::TrafficKind::Human
+        && ev.event_name.is_none()
+        && is_human_noise_path(&ev.path)
+    {
+        ev.traffic_kind = crate::wire::TrafficKind::Bot;
+        ev.bot_name = Some("ScannerProbe".to_string());
+        ev.basis = Some(crate::wire::ClassificationBasis::Pattern);
+        ev.bot_verified = None;
+        ev.ai_referral = None;
+        ev.browser = None;
+        ev.os = None;
+        ev.device = None;
+    }
+}
+
 /// Filter out non-pageview noise (non-GET methods, static assets, prefetches, ignored paths).
 pub fn is_noise_hit(hit: &ParsedLogHit, clean_path: &str, ignore_paths: &[String]) -> bool {
     if !hit.method.eq_ignore_ascii_case("GET") {
@@ -499,8 +552,22 @@ mod tests {
         assert!(is_human_noise_path("/www/.env"));
         assert!(is_human_noise_path("/api/notifications/unread-count"));
         assert!(is_human_noise_path("/.env"));
+        assert!(is_human_noise_path("/docker-secrets.env"));
+        assert!(is_human_noise_path("/smtp.env"));
+        assert!(is_human_noise_path("/s3.yml"));
+        assert!(is_human_noise_path("/secrets.yaml"));
+        assert!(is_human_noise_path("/web.config"));
+        assert!(is_human_noise_path("/terraform.tfvars"));
+        assert!(is_human_noise_path("/wp-json"));
+        assert!(is_human_noise_path(
+            "/wp-json/gravitysmtp/v1/tests/mock-data"
+        ));
+        assert!(is_human_noise_path("/telescope"));
+        assert!(is_human_noise_path("/userfiles/x"));
         assert!(is_human_noise_path("/up"));
         assert!(!is_human_noise_path("/pricing"));
+        assert!(!is_human_noise_path("/settings"));
+        assert!(!is_human_noise_path("/blog/yaml-guide"));
         assert!(!is_noise_hit(&hit, "/llms.txt", &[]));
         assert!(!is_noise_hit(&hit, "/pricing", &["/healthz".into()]));
         assert!(is_noise_hit(&hit, "/healthz", &["/healthz".into()]));
@@ -513,5 +580,41 @@ mod tests {
         let parsed = parse_caddy_json(next_prefetch).unwrap();
         assert!(parsed.is_non_document_fetch);
         assert!(is_noise_hit(&parsed, "/pricing", &[]));
+    }
+
+    #[test]
+    fn reclassify_server_noise_event_moves_server_scanner_probes_to_bot() {
+        let mut srv = crate::wire::IngestEvent {
+            path: "/docker-secrets.env".into(),
+            traffic_kind: crate::wire::TrafficKind::Human,
+            source: crate::wire::EventSource::Server,
+            browser: Some("Chrome".into()),
+            ..Default::default()
+        };
+        reclassify_server_noise_event(&mut srv);
+        assert_eq!(srv.traffic_kind, crate::wire::TrafficKind::Bot);
+        assert_eq!(srv.bot_name.as_deref(), Some("ScannerProbe"));
+        assert!(srv.browser.is_none());
+
+        // Browser JS events and AI crawlers are not reclassified.
+        let mut js = crate::wire::IngestEvent {
+            path: "/settings".into(),
+            traffic_kind: crate::wire::TrafficKind::Human,
+            source: crate::wire::EventSource::Js,
+            ..Default::default()
+        };
+        reclassify_server_noise_event(&mut js);
+        assert_eq!(js.traffic_kind, crate::wire::TrafficKind::Human);
+
+        let mut ai = crate::wire::IngestEvent {
+            path: "/robots.txt".into(),
+            traffic_kind: crate::wire::TrafficKind::AiCrawler,
+            bot_name: Some("GPTBot".into()),
+            source: crate::wire::EventSource::Server,
+            ..Default::default()
+        };
+        reclassify_server_noise_event(&mut ai);
+        assert_eq!(ai.traffic_kind, crate::wire::TrafficKind::AiCrawler);
+        assert_eq!(ai.bot_name.as_deref(), Some("GPTBot"));
     }
 }
