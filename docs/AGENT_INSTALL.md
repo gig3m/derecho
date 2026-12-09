@@ -8,7 +8,7 @@ Copy the prompt for the topology you want, fill in the bracketed values, and pas
 
 ## Prompt 1 — Standalone (All-in-One on a Single VPS)
 
-Best for: one server running Nginx or Caddy where you want logs, first-party `/_d.js`, SQLite, and the dashboard in a single ~8.5 MB binary.
+Best for: one server running Nginx or Caddy where you want logs, first-party `/_d.js`, SQLite, and the dashboard in a single ~8 MB binary.
 
 ```text
 Install and verify `derecho` in standalone mode on <HOST> for <DOMAIN> (site_id: <SITE_ID>):

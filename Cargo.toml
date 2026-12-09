@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 authors = ["Kyle Arrington"]
@@ -47,4 +47,5 @@ zstd = "0.13"
 lto = true
 codegen-units = 1
 strip = true
-opt-level = "s"
+opt-level = "z"
+panic = "abort"

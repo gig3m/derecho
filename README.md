@@ -7,7 +7,7 @@
 <p align="center"><strong>Complete analytics that live beside your site.</strong></p>
 
 <p align="center">
-  One <strong>~8.5 MB</strong> static Rust binary. <strong>~8–10 MiB of live RAM.</strong> No extra VPS, no ClickHouse, no Postgres, no Docker Compose stack.<br />
+  One <strong>~8 MB</strong> static Rust binary. <strong>~10 MiB of live RAM.</strong> No extra VPS, no ClickHouse, no Postgres, no Docker Compose stack.<br />
   Installed by your coding agent in 60 seconds, operated Day-2 over a built-in <strong>14-tool read-write MCP server</strong> with zero SSH.
 </p>
 
@@ -27,7 +27,7 @@
 ## Why `derecho`?
 
 1. **Runs right beside your website — no extra VPS.**
-   Plausible Community Edition recommends 2 GB+ RAM (Elixir + ClickHouse + PostgreSQL in Docker). Umami requires Node.js 20+ and PostgreSQL (typically a 1 GB+ VPS). `derecho` is a single static musl binary (~8.5 MB) with embedded WAL SQLite and `mmap` auto-updating GeoIP/ASN that runs at **~8–10 MiB RSS** on the exact same $4–$10 box already serving your site — or scales into a multi-server fleet (`agent` + `server`) using the exact same binary.
+   Plausible Community Edition recommends 2 GB+ RAM (Elixir + ClickHouse + PostgreSQL in Docker). Umami requires Node.js 20+ and PostgreSQL (typically a 1 GB+ VPS). `derecho` is a single static musl binary (~8 MB) with embedded WAL SQLite and `mmap` auto-updating GeoIP/ASN that runs at **~10 MiB RSS** on the exact same $4–$10 box already serving your site — or scales into a multi-server fleet (`agent` + `server`) using the exact same binary.
 2. **Built for the AI-native developer.**
    - **Day-1 (Install):** Copy-paste one prompt from [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) into Claude Code, Codex, Antigravity, or Cursor. Every step has deterministic JSON verification (`derecho doctor --json`, `derecho test-hit --json`, `POST /api/v1/probe`).
    - **Day-2 (Zero SSH):** Keep boot and auth config strictly read-only in `server.toml`, while adding sites, conversion goals, Discord/HMAC webhooks, and one-time password setup links live via **14 MCP tools** (`POST /mcp`) or `/settings` — zero SSH, zero restarts.
@@ -44,7 +44,7 @@
 
 | Capability | **`derecho`** | **Plausible (Self-Hosted)** | **Umami** | **GA4** | **GoAccess** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Runtime Footprint** | **1 binary (~8.5 MB), ~8–10 MiB RSS** | Elixir + ClickHouse + Postgres (2 GB+ RAM rec.) | Node.js 20+ + Postgres (1 GB+ VPS typical) | SaaS (heavy JS) | CLI / log parser |
+| **Runtime Footprint** | **1 binary (~8 MB), ~10 MiB RSS** | Elixir + ClickHouse + Postgres (2 GB+ RAM rec.) | Node.js 20+ + Postgres (1 GB+ VPS typical) | SaaS (heavy JS) | CLI / log parser |
 | **Needs Its Own VPS?** | **No** — runs beside your site | Usually yes | Usually yes | SaaS | No |
 | **JS Beacon Size** | **1.1 KB gzipped** (optional, first-party `/_d.js`) | ~1–2 KB | ~2 KB | ~45+ KB | None |
 | **Complete Browser + Server + AI Split** | **Yes** (6 collection vectors) | JS-only | JS-only | JS-only | Logs-only |
