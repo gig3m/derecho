@@ -99,7 +99,7 @@ pub async fn handle_mcp(
                     },
                     {
                         "name": "get_report",
-                        "description": "Get full analytics report for a site: overview, period deltas, live visitors, sessions/bounce, hourly timeseries, top pages, top referrers, AI crawlers, locations (city/region/country), browsers/OS/devices, UTM campaigns, and agents. Supports optional drill-down filters.",
+                        "description": "Get full analytics report for a site: overview, period deltas, live visitors, sessions/bounce, hourly timeseries, top pages, top referrers, AI crawlers, locations (city/region/country), browsers/OS/devices, UTM campaigns, goals, funnels, and agents. Supports optional drill-down filters. Funnels count unique daily human visitors (server, JS, and hybrid) who hit each step in chronological order; direct landings on later steps do not count.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
