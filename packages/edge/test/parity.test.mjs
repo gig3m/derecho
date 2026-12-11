@@ -14,6 +14,7 @@ import {
   extractUaProducts,
   normalizePath,
   parseUtms,
+  utcDay,
 } from "../src/core.js";
 import { createCloudflareWorkerHandler } from "../src/cloudflare-worker.js";
 import { createCloudflarePagesMiddleware } from "../src/cloudflare-pages.js";
@@ -105,7 +106,7 @@ globalThis.fetch = async (url, init) => {
   const u = String(url);
   if (u.includes("/ingest/v1/salt")) {
     return new Response(
-      JSON.stringify({ site_id: "mysite", day: 20261207, salt_hex: saltHex, expires_at: 9999999999 }),
+      JSON.stringify({ site_id: "mysite", day: utcDay(Date.now()/1000), salt_hex: saltHex, expires_at: 9999999999 }),
       { status: 200 }
     );
   }
@@ -258,7 +259,7 @@ const retryBatchIds = [];
 const deliveryErrors = [];
 globalThis.fetch = async (url, init) => {
   if (String(url).includes("/ingest/v1/salt")) {
-    return new Response(JSON.stringify({ day: "2026-12-08", salt_hex: "07".repeat(32) }), { status: 200 });
+    return new Response(JSON.stringify({ day: utcDay(Date.now()/1000), salt_hex: "07".repeat(32) }), { status: 200 });
   }
   const body = JSON.parse(init.body);
   if (body.events[0].path === "/retry-test") {
@@ -319,6 +320,37 @@ assert.equal(retryBatchIds[1], retryBatchIds[2], "retry 2 reuses identical batch
 assert.equal(refShipped.length, 2, "normal + retried event delivered; 402 hard-fail not delivered");
 assert.equal(deliveryErrors.length, 1, "402 non-retryable failure reported to onDeliveryError");
 assert.equal(deliveryErrors[0].status, 402);
+
+// A cold cache must retry the prerequisite salt request before shipping.
+for (const status of [429, 503, 403, 200]) {
+  let attempts = 0;
+  let delivered = 0;
+  const errors = [];
+  const cold = createEdgeBridge({
+    hubUrl: "https://hub.example", siteId: "cold-" + status, token: "test", retryBaseMs: 0,
+    onDeliveryError: info => errors.push(info),
+  });
+  globalThis.fetch = async url => {
+    if (url.includes("/salt?")) {
+      if (++attempts === 1) {
+        if (status === 200) return Response.json({day: 19990101, salt_hex: "07".repeat(32)});
+        return new Response(null, { status });
+      }
+      return Response.json({ day: utcDay(Date.now()/1000), salt_hex: "07".repeat(32) });
+    }
+    delivered++;
+    return Response.json({ accepted: 1 });
+  };
+  const jobs = [];
+  cold.trackEdgeResponse(new Request("https://example.com/"), new Response("ok"), {
+    ip: "192.0.2.1", waitUntil: job => jobs.push(job),
+  });
+  await Promise.all(jobs);
+  globalThis.fetch = prevFetch;
+  assert.equal(attempts, status === 403 ? 1 : 2);
+  assert.equal(delivered, status === 403 ? 0 : 1);
+  assert.deepEqual(errors.map(e => [e.stage, e.status, e.attempts]), status === 403 ? [["salt",403,1]] : []);
+}
 
 console.log(
   `ALL @derecho/edge PARITY TESTS PASSED (${AI_CRAWLERS.length} AI crawlers, ${KNOWN_BOTS.length} bots, ${AI_REFERRAL_DOMAINS.length} AI referrals, 4 platform adapters, normalization & retry verified).`

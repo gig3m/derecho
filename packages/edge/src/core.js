@@ -260,15 +260,46 @@ export async function computeVisitorHash(saltBytes, siteId, ip, userAgent) {
   return bytesToHex(digest.subarray(0, 16));
 }
 
-async function getDailySalt(hubUrl, token, siteId, day) {
+async function getDailySalt(hubUrl, token, siteId, day, { maxRetries = 2, retryBaseMs = 150, onDeliveryError } = {}) {
   const key = `${hubUrl}:${siteId}:${day}`;
   const cached = saltCache.get(key);
   if (cached) return cached;
 
   const url = `${hubUrl.replace(/\/+$/, "")}/ingest/v1/salt?site_id=${encodeURIComponent(siteId)}`;
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-  if (!res.ok) return null;
-  const data = await res.json();
+  let data;
+  let status = 0;
+  let error = null;
+  let attempts = 0;
+  while (attempts <= maxRetries) {
+    attempts++;
+    try {
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      status = res.status;
+      error = null;
+      if (res.ok) {
+        const payload = await res.json();
+        if (!/^[0-9a-f]{64}$/i.test(payload?.salt_hex)) throw new Error("Invalid daily salt");
+        if (payload.day !== day && !(payload.next_day === day && /^[0-9a-f]{64}$/i.test(payload.next_salt_hex))) {
+          throw new Error("Salt unavailable for event day");
+        }
+        data = payload;
+        break;
+      }
+      if (status !== 429 && status < 500) break;
+    } catch (err) {
+      status = 0;
+      error = err;
+    }
+    if (attempts <= maxRetries && retryBaseMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryBaseMs * attempts));
+    }
+  }
+  if (!data) {
+    const info = { stage: "salt", status, attempts, error };
+    if (onDeliveryError) onDeliveryError(info);
+    else console.error("[derecho-edge] salt fetch failed", info);
+    return null;
+  }
 
   if (saltCache.size > 32) saltCache.clear();
   if (data.day && data.salt_hex) {
@@ -281,7 +312,7 @@ async function getDailySalt(hubUrl, token, siteId, day) {
       saltCache.set(`${hubUrl}:${siteId}:${data.next_day}`, nextBytes);
     }
   }
-  return saltCache.get(key) || (data.salt_hex ? hexToBytes(data.salt_hex) : null);
+  return saltCache.get(key) || null;
 }
 
 function stripWww(h) {
@@ -705,7 +736,7 @@ export function createEdgeBridge(opts) {
 
       const job = (async () => {
         try {
-          const salt = await getDailySalt(hubUrl, token, siteId, utcDay(ts));
+          const salt = await getDailySalt(hubUrl, token, siteId, utcDay(ts), { maxRetries, retryBaseMs, onDeliveryError });
           if (!salt) return;
           const visitor_hash = await computeVisitorHash(salt, siteId, ip, ua);
           const cls = classifyRequest(ua, referrerHost, utm_source);
@@ -766,7 +797,7 @@ export function createEdgeBridge(opts) {
 
     const job = (async () => {
       try {
-        const salt = await getDailySalt(hubUrl, token, siteId, utcDay(ts));
+        const salt = await getDailySalt(hubUrl, token, siteId, utcDay(ts), { maxRetries, retryBaseMs, onDeliveryError });
         if (!salt) return;
         const visitor_hash = await computeVisitorHash(salt, siteId, ip, ua);
         const cls = classifyRequest(ua, referrerHost, utm_source);
