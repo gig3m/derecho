@@ -124,6 +124,7 @@ struct AiRollupDelta {
     address_verified_delta: i64,
     declared_delta: i64,
     impersonated_delta: i64,
+    excluded_delta: i64,
 }
 
 fn ai_rollup_contribution(
@@ -163,6 +164,11 @@ fn ai_rollup_contribution(
             address_verified_delta: addr_ver,
             declared_delta: declared,
             impersonated_delta: impersonated,
+            excluded_delta: if impersonated == 0 && super::writer::excluded_ai_status(status) {
+                sign
+            } else {
+                0
+            },
         });
     }
     if basis == Some(ClassificationBasis::Impersonated) {
@@ -179,6 +185,7 @@ fn ai_rollup_contribution(
             address_verified_delta: 0,
             declared_delta: 0,
             impersonated_delta: sign,
+            excluded_delta: 0,
         });
     }
     None
@@ -293,6 +300,13 @@ fn rederive_verdict(row: &StoredRow) -> Option<DerivedVerdict> {
     None
 }
 
+#[derive(Default)]
+struct HourChanges {
+    updates: Vec<(i64, DerivedVerdict)>,
+    deltas: Vec<AiRollupDelta>,
+    visitors: BTreeSet<Vec<u8>>,
+}
+
 /// Stateful, incremental reclassification runner that processes one bounded batch per `step()`
 /// call so the single-writer loop can interleave incoming `Events` between batches, while
 /// rebuilding each affected `(site_id, hour_ts)` strictly once.
@@ -306,9 +320,9 @@ pub struct ReclassifySession {
     scanned: usize,
     changed: usize,
     affected_hours: BTreeSet<(String, i64)>,
-    pending_hours: BTreeMap<(String, i64), Vec<AiRollupDelta>>,
-    pending_human_days: BTreeSet<(String, i32, i64)>,
-    pending_human_visitors: BTreeSet<(String, Vec<u8>)>,
+    // Keep changed rows at their old version until all dependent aggregates can
+    // commit with them. A cancelled scan can simply rediscover the open hour.
+    pending_hours: BTreeMap<(String, i64), HourChanges>,
     site_changed_counts: BTreeMap<String, usize>,
     site_affected_hours: BTreeMap<String, BTreeSet<i64>>,
     audience_moves: BTreeMap<String, usize>,
@@ -323,10 +337,10 @@ impl ReclassifySession {
         let cutoff_ts = if opts.retention_days == 0 {
             i64::MIN
         } else {
-            // Round up to the next full hour boundary so a partially-pruned boundary hour is never
+            // Only process complete UTC days. Neither sessions nor unique visitors can be
             // rebuilt from incomplete `raw_events`.
             let raw_cutoff = now - (opts.retention_days as i64) * 86_400;
-            raw_cutoff - raw_cutoff.rem_euclid(3600) + 3600
+            raw_cutoff - raw_cutoff.rem_euclid(86_400) + 86_400
         };
         Self {
             opts,
@@ -339,8 +353,6 @@ impl ReclassifySession {
             changed: 0,
             affected_hours: BTreeSet::new(),
             pending_hours: BTreeMap::new(),
-            pending_human_days: BTreeSet::new(),
-            pending_human_visitors: BTreeSet::new(),
             site_changed_counts: BTreeMap::new(),
             site_affected_hours: BTreeMap::new(),
             audience_moves: BTreeMap::new(),
@@ -375,7 +387,7 @@ impl ReclassifySession {
 
         self.scanned += batch.len();
 
-        let mut updates: Vec<(i64, Option<DerivedVerdict>)> = Vec::with_capacity(batch.len());
+        let mut unchanged: Vec<i64> = Vec::with_capacity(batch.len());
 
         for row in &batch {
             let derived = rederive_verdict(row);
@@ -399,7 +411,20 @@ impl ReclassifySession {
                 }
                 let hour_ts = row.ts - row.ts.rem_euclid(3600);
                 let hour_key = (row.site_id.clone(), hour_ts);
-                let deltas = self.pending_hours.entry(hour_key.clone()).or_default();
+                self.affected_hours.insert(hour_key.clone());
+                *self
+                    .site_changed_counts
+                    .entry(row.site_id.clone())
+                    .or_insert(0) += 1;
+                self.site_affected_hours
+                    .entry(row.site_id.clone())
+                    .or_default()
+                    .insert(hour_ts);
+                if self.opts.dry_run {
+                    continue;
+                }
+                let changes = self.pending_hours.entry(hour_key).or_default();
+                changes.updates.push((row.id, d.clone()));
                 if let Some(old_delta) = ai_rollup_contribution(
                     &row.traffic_kind,
                     row.bot_name.as_deref(),
@@ -408,7 +433,7 @@ impl ReclassifySession {
                     row.bytes,
                     -1,
                 ) {
-                    deltas.push(old_delta);
+                    changes.deltas.push(old_delta);
                 }
                 if let Some(new_delta) = ai_rollup_contribution(
                     d.traffic_kind,
@@ -418,63 +443,26 @@ impl ReclassifySession {
                     row.bytes,
                     1,
                 ) {
-                    deltas.push(new_delta);
+                    changes.deltas.push(new_delta);
                 }
 
-                if row.traffic_kind == "human" || d.traffic_kind == "human" {
-                    let day = utc_day(row.ts);
-                    let day_start = row.ts - row.ts.rem_euclid(86_400);
-                    self.pending_human_days
-                        .insert((row.site_id.clone(), day, day_start));
-                    if let Some(ref vh) = row.visitor_hash {
-                        self.pending_human_visitors
-                            .insert((row.site_id.clone(), vh.clone()));
-                    }
+                if (row.traffic_kind == "human" || d.traffic_kind == "human")
+                    && let Some(ref vh) = row.visitor_hash
+                {
+                    changes.visitors.insert(vh.clone());
                 }
-
-                self.affected_hours.insert(hour_key);
-                *self
-                    .site_changed_counts
-                    .entry(row.site_id.clone())
-                    .or_insert(0) += 1;
-                self.site_affected_hours
-                    .entry(row.site_id.clone())
-                    .or_default()
-                    .insert(hour_ts);
-                updates.push((row.id, derived));
             } else {
-                updates.push((row.id, None));
+                unchanged.push(row.id);
             }
         }
 
         if !self.opts.dry_run {
             let tx = conn.transaction()?;
             {
-                let mut upd_changed = tx.prepare_cached(
-                    "UPDATE raw_events
-                     SET traffic_kind = ?1,
-                         bot_name = ?2,
-                         agent_id = ?3,
-                         basis = ?4,
-                         ai_referral = CASE WHEN ?1 = 'human' THEN ai_referral ELSE NULL END,
-                         catalog_version = ?5
-                     WHERE id = ?6",
-                )?;
                 let mut upd_ver =
                     tx.prepare_cached("UPDATE raw_events SET catalog_version = ?1 WHERE id = ?2")?;
-                for (id, derived) in updates {
-                    if let Some(d) = derived {
-                        upd_changed.execute(params![
-                            d.traffic_kind,
-                            d.bot_name,
-                            d.agent_id,
-                            d.basis.as_str(),
-                            self.target_ver,
-                            id,
-                        ])?;
-                    } else {
-                        upd_ver.execute(params![self.target_ver, id])?;
-                    }
+                for id in unchanged {
+                    upd_ver.execute(params![self.target_ver, id])?;
                 }
             }
             // Rebuild every completed hour (strictly before `batch_tail_hour`) inside the same
@@ -596,22 +584,34 @@ impl ReclassifySession {
             .cloned()
             .collect();
 
+        let mut upd_changed = tx.prepare_cached(
+            "UPDATE raw_events
+                     SET traffic_kind = ?1,
+                         bot_name = ?2,
+                         agent_id = ?3,
+                         basis = ?4,
+                         ai_referral = CASE WHEN ?1 = 'human' THEN ai_referral ELSE NULL END,
+                         catalog_version = ?5
+                     WHERE id = ?6",
+        )?;
         for key in ready_keys {
-            if let Some(deltas) = self.pending_hours.remove(&key) {
-                rebuild_hour_rollups_in_tx_with_deltas(tx, &key.0, key.1, Some(&deltas))?;
-            }
-        }
-
-        // Rebuild affected `daily_visitors` and `sessions` when no open hour remains for them
-        // (at EOF, `keep_open_hour` is `None`, so all remaining human materializations flush).
-        if keep_open_hour.is_none() {
-            let days = std::mem::take(&mut self.pending_human_days);
-            for (site_id, day, day_start) in days {
-                rebuild_daily_visitors_in_tx(tx, &site_id, day, day_start)?;
-            }
-            let visitors = std::mem::take(&mut self.pending_human_visitors);
-            for (site_id, visitor_hash) in visitors {
-                rebuild_visitor_sessions_in_tx(tx, &site_id, &visitor_hash)?;
+            if let Some(changes) = self.pending_hours.remove(&key) {
+                for (id, d) in changes.updates {
+                    upd_changed.execute(params![
+                        d.traffic_kind,
+                        d.bot_name,
+                        d.agent_id,
+                        d.basis.as_str(),
+                        self.target_ver,
+                        id
+                    ])?;
+                }
+                rebuild_hour_rollups_in_tx_with_deltas(tx, &key.0, key.1, Some(&changes.deltas))?;
+                let day_start = key.1 - key.1.rem_euclid(86_400);
+                for visitor in changes.visitors {
+                    rebuild_daily_visitor_in_tx(tx, &key.0, utc_day(key.1), day_start, &visitor)?;
+                    rebuild_visitor_sessions_in_tx(tx, &key.0, &visitor)?;
+                }
             }
         }
         Ok(())
@@ -680,16 +680,17 @@ fn is_human_excluded(status: i64, source: &str) -> bool {
         || ((status >= 400 || ((300..400).contains(&status) && status != 304)) && is_server_like)
 }
 
-fn rebuild_daily_visitors_in_tx(
+fn rebuild_daily_visitor_in_tx(
     tx: &rusqlite::Transaction<'_>,
     site_id: &str,
     day: i32,
     day_start: i64,
+    visitor: &[u8],
 ) -> rusqlite::Result<()> {
     let day_end = day_start + 86_400;
     tx.execute(
-        "DELETE FROM daily_visitors WHERE site_id = ?1 AND day = ?2",
-        params![site_id, day],
+        "DELETE FROM daily_visitors WHERE site_id = ?1 AND day = ?2 AND visitor_hash = ?3",
+        params![site_id, day, visitor],
     )?;
     tx.execute(
         "INSERT INTO daily_visitors (site_id, day, visitor_hash, js_verified)
@@ -698,14 +699,14 @@ fn rebuild_daily_visitors_in_tx(
          FROM raw_events
          WHERE site_id = ?1 AND ts >= ?3 AND ts < ?4
            AND traffic_kind = 'human'
-           AND visitor_hash IS NOT NULL
+           AND visitor_hash = ?5
            AND NOT (
                status >= 500
                OR ((status >= 400 OR (status >= 300 AND status < 400 AND status != 304))
                    AND source IN ('server', 'pixel'))
            )
          GROUP BY site_id, visitor_hash",
-        params![site_id, day, day_start, day_end],
+        params![site_id, day, day_start, day_end, visitor],
     )?;
     Ok(())
 }
@@ -936,9 +937,9 @@ fn rebuild_hour_rollups_in_tx_with_deltas(
             "INSERT INTO stats_ai_crawlers_hourly (
                 site_id, hour_ts, bot_name, status_class, hits, bytes,
                 verified_hits, spoofed_hits,
-                signed_hits, address_verified_hits, declared_hits, impersonated_hits
+                signed_hits, address_verified_hits, declared_hits, impersonated_hits, excluded_hits
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(site_id, hour_ts, bot_name, status_class)
              DO UPDATE SET
                  hits = MAX(0, hits + excluded.hits),
@@ -948,7 +949,8 @@ fn rebuild_hour_rollups_in_tx_with_deltas(
                  signed_hits = MAX(0, signed_hits + excluded.signed_hits),
                  address_verified_hits = MAX(0, address_verified_hits + excluded.address_verified_hits),
                  declared_hits = MAX(0, declared_hits + excluded.declared_hits),
-                 impersonated_hits = MAX(0, impersonated_hits + excluded.impersonated_hits)",
+                 impersonated_hits = MAX(0, impersonated_hits + excluded.impersonated_hits),
+                 excluded_hits = MAX(0,excluded_hits + excluded.excluded_hits)",
         )?;
         for d in deltas {
             delta_stmt.execute(params![
@@ -964,6 +966,7 @@ fn rebuild_hour_rollups_in_tx_with_deltas(
                 d.address_verified_delta,
                 d.declared_delta,
                 d.impersonated_delta,
+                d.excluded_delta,
             ])?;
         }
         tx.execute(
@@ -974,14 +977,15 @@ fn rebuild_hour_rollups_in_tx_with_deltas(
     }
 
     let mut hourly_stmt = tx.prepare_cached(
-        "INSERT INTO stats_hourly (site_id, hour_ts, path, pageviews, hybrid_views, js_only_views, server_only_views)
-         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
+        "INSERT INTO stats_hourly (site_id, hour_ts, path, pageviews, hybrid_views, js_only_views, server_only_views, verified_ai_referrals)
+         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7)
          ON CONFLICT(site_id, hour_ts, path)
          DO UPDATE SET
              pageviews = pageviews + 1,
              hybrid_views = hybrid_views + excluded.hybrid_views,
              js_only_views = js_only_views + excluded.js_only_views,
-             server_only_views = server_only_views + excluded.server_only_views",
+             server_only_views = server_only_views + excluded.server_only_views,
+             verified_ai_referrals = verified_ai_referrals + excluded.verified_ai_referrals",
     )?;
 
     let mut ref_stmt = tx.prepare_cached(
@@ -995,9 +999,9 @@ fn rebuild_hour_rollups_in_tx_with_deltas(
         "INSERT INTO stats_ai_crawlers_hourly (
             site_id, hour_ts, bot_name, status_class, hits, bytes,
             verified_hits, spoofed_hits,
-            signed_hits, address_verified_hits, declared_hits, impersonated_hits
+            signed_hits, address_verified_hits, declared_hits, impersonated_hits, excluded_hits
          )
-         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(site_id, hour_ts, bot_name, status_class)
          DO UPDATE SET
              hits = hits + 1,
@@ -1007,7 +1011,8 @@ fn rebuild_hour_rollups_in_tx_with_deltas(
              signed_hits = signed_hits + excluded.signed_hits,
              address_verified_hits = address_verified_hits + excluded.address_verified_hits,
              declared_hits = declared_hits + excluded.declared_hits,
-             impersonated_hits = impersonated_hits + excluded.impersonated_hits",
+             impersonated_hits = impersonated_hits + excluded.impersonated_hits,
+             excluded_hits = excluded_hits + excluded.excluded_hits",
     )?;
 
     let mut bot_stmt = tx.prepare_cached(
@@ -1108,6 +1113,8 @@ fn rebuild_hour_rollups_in_tx_with_deltas(
                         hybrid,
                         js_only,
                         server_only,
+                        (hybrid + js_only)
+                            * i64::from(ai_referral.as_deref().is_some_and(|a| !a.is_empty())),
                     ])?;
 
                     if let Some(ref host) = referrer_host {
@@ -1185,6 +1192,7 @@ fn rebuild_hour_rollups_in_tx_with_deltas(
                     addr_ver,
                     declared,
                     impersonated,
+                    impersonated == 0 && super::writer::excluded_ai_status(status),
                 ])?;
             }
             _ => {
@@ -1207,6 +1215,7 @@ fn rebuild_hour_rollups_in_tx_with_deltas(
                         0i64,
                         0i64,
                         1i64,
+                        0i64,
                     ])?;
                 } else {
                     let mut label = bot_name.unwrap_or_else(|| "UnknownBot".to_string());

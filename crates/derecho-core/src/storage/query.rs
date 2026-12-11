@@ -2528,9 +2528,9 @@ fn query_verified_overview_rollup(
                 |r| r.get(0),
             )?;
             ai_ref = conn.query_row(
-                "SELECT COALESCE(SUM(hits), 0)
-                 FROM stats_referrers_hourly
-                 WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3 AND ai_referral != ''",
+                "SELECT COALESCE(SUM(verified_ai_referrals), 0)
+                 FROM stats_hourly
+                 WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3",
                 params![site_id, from_hour, to_hour],
                 |r| r.get(0),
             )?;

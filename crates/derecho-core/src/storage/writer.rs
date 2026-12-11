@@ -5,7 +5,7 @@ use crate::storage::migrations::apply_migrations;
 use crate::storage::reclassify::{ReclassifyOptions, ReclassifyReport, ReclassifySession};
 use crate::wire::{ClassificationBasis, EventSource, IngestEvent, TrafficKind};
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -508,6 +508,10 @@ fn flush_batch(conn: &mut Connection, buf: &mut Vec<IngestEvent>, max_retry_buf:
     }
 }
 
+pub(super) fn excluded_ai_status(status: i64) -> bool {
+    ((300..400).contains(&status) && status != 304) || status == 404
+}
+
 fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     let mut unrecognised_signers: HashMap<(String, i64), HashSet<String>> = HashMap::new();
@@ -557,13 +561,14 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
 
         let mut hourly_stmt = tx.prepare_cached(
             "INSERT INTO stats_hourly (
-                site_id, hour_ts, path, pageviews, hybrid_views, js_only_views, server_only_views
-             ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
+                site_id, hour_ts, path, pageviews, hybrid_views, js_only_views, server_only_views, verified_ai_referrals
+             ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7)
              ON CONFLICT(site_id, hour_ts, path) DO UPDATE SET
                  pageviews = stats_hourly.pageviews + 1,
                  hybrid_views = stats_hourly.hybrid_views + excluded.hybrid_views,
                  js_only_views = stats_hourly.js_only_views + excluded.js_only_views,
-                 server_only_views = stats_hourly.server_only_views + excluded.server_only_views",
+                 server_only_views = stats_hourly.server_only_views + excluded.server_only_views,
+             verified_ai_referrals = verified_ai_referrals + excluded.verified_ai_referrals",
         )?;
 
         let mut ref_stmt = tx.prepare_cached(
@@ -577,8 +582,8 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
             "INSERT INTO stats_ai_crawlers_hourly (
                 site_id, hour_ts, bot_name, status_class, hits, bytes,
                 verified_hits, spoofed_hits,
-                signed_hits, address_verified_hits, declared_hits, impersonated_hits
-             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                signed_hits, address_verified_hits, declared_hits, impersonated_hits, excluded_hits
+             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(site_id, hour_ts, bot_name, status_class) DO UPDATE SET
                  hits = stats_ai_crawlers_hourly.hits + 1,
                  bytes = stats_ai_crawlers_hourly.bytes + excluded.bytes,
@@ -587,7 +592,8 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                  signed_hits = stats_ai_crawlers_hourly.signed_hits + excluded.signed_hits,
                  address_verified_hits = stats_ai_crawlers_hourly.address_verified_hits + excluded.address_verified_hits,
                  declared_hits = stats_ai_crawlers_hourly.declared_hits + excluded.declared_hits,
-                 impersonated_hits = stats_ai_crawlers_hourly.impersonated_hits + excluded.impersonated_hits",
+                 impersonated_hits = stats_ai_crawlers_hourly.impersonated_hits + excluded.impersonated_hits,
+             excluded_hits = excluded_hits + excluded.excluded_hits",
         )?;
 
         let mut custom_event_stmt = tx.prepare_cached(
@@ -633,11 +639,11 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
         )?;
 
         let mut session_lookup_stmt = tx.prepare_cached(
-            "SELECT id, started_ts, last_ts FROM sessions
+            "SELECT id FROM sessions
              WHERE site_id = ?1 AND visitor_hash = ?2
                AND ?3 >= started_ts - 1800 AND ?3 <= last_ts + 1800
-             ORDER BY ABS(last_ts - ?3) ASC
-             LIMIT 1",
+             ORDER BY started_ts ASC
+             LIMIT 2",
         )?;
 
         let mut session_insert_stmt = tx.prepare_cached(
@@ -653,6 +659,11 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
              SET started_ts = MIN(started_ts, ?2),
                  last_ts = MAX(last_ts, ?2),
                  entry_path = CASE WHEN ?2 < started_ts THEN ?3 ELSE entry_path END,
+                 referrer_host = CASE WHEN ?2 < started_ts THEN ?10 ELSE referrer_host END,
+                 ai_referral = CASE WHEN ?2 < started_ts THEN ?11 ELSE ai_referral END,
+                 utm_source = CASE WHEN ?2 < started_ts THEN ?12 ELSE utm_source END,
+                 utm_medium = CASE WHEN ?2 < started_ts THEN ?13 ELSE utm_medium END,
+                 utm_campaign = CASE WHEN ?2 < started_ts THEN ?14 ELSE utm_campaign END,
                  exit_path = CASE WHEN ?2 >= last_ts THEN ?3 ELSE exit_path END,
                  pageviews = pageviews + 1,
                  country = COALESCE(country, ?4),
@@ -675,6 +686,13 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                 .map(|v| v.join(" "));
             let asn_i64 = ev.asn.map(i64::from);
 
+            let basis = ev.basis.or_else(|| {
+                (ev.traffic_kind == TrafficKind::AiCrawler).then_some(match ev.bot_verified {
+                    Some(true) => ClassificationBasis::AddressVerified,
+                    Some(false) => ClassificationBasis::Impersonated,
+                    None => ClassificationBasis::Declared,
+                })
+            });
             raw_stmt.execute(params![
                 ev.site_id,
                 ev.ts,
@@ -699,7 +717,7 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                 ev.source.as_str(),
                 ev.event_name,
                 ev.agent_id,
-                ev.basis.map(ClassificationBasis::as_str),
+                basis.map(ClassificationBasis::as_str),
                 ev.signer,
                 ev.signature.map(|s| s.as_str()),
                 ua_products_str,
@@ -744,21 +762,55 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                             hybrid,
                             js_only,
                             server_only,
+                            (hybrid + js_only)
+                                * i64::from(
+                                    ev.ai_referral.as_deref().is_some_and(|a| !a.is_empty())
+                                ),
                         ])?;
 
                         // Materialize 30-minute inactivity session for visit-level attribution
                         // (matched by event-time interval so delayed spooled batches attach cleanly).
-                        let existing_session: Option<(i64, i64, i64)> = session_lookup_stmt
-                            .query_row(
+                        let (first, second) = {
+                            let mut matches = session_lookup_stmt.query_map(
                                 params![ev.site_id, ev.visitor_hash.as_slice(), ev.ts],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                            )
-                            .optional()?;
-                        if let Some((sess_id, _, _)) = existing_session {
+                                |r| r.get::<_, i64>(0),
+                            )?;
+                            (matches.next().transpose()?, matches.next().transpose()?)
+                        };
+                        if let Some(sess_id) = first {
                             session_update_stmt.execute(params![
-                                sess_id, ev.ts, ev.path, ev.country, ev.region, ev.city,
-                                ev.browser, ev.os, ev.device,
+                                sess_id,
+                                ev.ts,
+                                ev.path,
+                                ev.country,
+                                ev.region,
+                                ev.city,
+                                ev.browser,
+                                ev.os,
+                                ev.device,
+                                ev.referrer_host,
+                                ev.ai_referral,
+                                ev.utm_source,
+                                ev.utm_medium,
+                                ev.utm_campaign,
                             ])?;
+                            if let Some(later) = second {
+                                // A delayed hit bridges two visits. Preserve the earlier
+                                // entry even if raw retention already pruned that page.
+                                tx.execute(
+                                    "UPDATE sessions AS a SET
+                                    last_ts=b.last_ts, exit_path=b.exit_path,
+                                    pageviews=a.pageviews+b.pageviews,
+                                    country=COALESCE(a.country,b.country),
+                                    region=COALESCE(a.region,b.region),
+                                    city=COALESCE(a.city,b.city),
+                                    browser=COALESCE(a.browser,b.browser),
+                                    os=COALESCE(a.os,b.os), device=COALESCE(a.device,b.device)
+                                    FROM sessions AS b WHERE a.id=?1 AND b.id=?2",
+                                    params![sess_id, later],
+                                )?;
+                                tx.execute("DELETE FROM sessions WHERE id=?1", [later])?;
+                            }
                         } else {
                             session_insert_stmt.execute(params![
                                 ev.site_id,
@@ -827,11 +879,7 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                 }
                 TrafficKind::AiCrawler => {
                     let status_class = ((ev.status / 100) * 100) as i64;
-                    let raw_basis = ev.basis.unwrap_or(match ev.bot_verified {
-                        Some(true) => ClassificationBasis::AddressVerified,
-                        Some(false) => ClassificationBasis::Impersonated,
-                        None => ClassificationBasis::Declared,
-                    });
+                    let raw_basis = basis.unwrap_or_default();
                     let basis = match raw_basis {
                         ClassificationBasis::Signed
                         | ClassificationBasis::AddressVerified
@@ -857,6 +905,7 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                         addr_ver,
                         declared,
                         impersonated,
+                        impersonated == 0 && excluded_ai_status(ev.status.into()),
                     ])?;
                 }
                 TrafficKind::Bot if ev.basis == Some(ClassificationBasis::Impersonated) => {
@@ -877,6 +926,7 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                         0i64,
                         0i64,
                         1i64,
+                        0i64,
                     ])?;
                 }
                 TrafficKind::Bot => {
@@ -909,6 +959,123 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
 mod tests {
     use super::*;
     use crate::storage::migrations::apply_migrations;
+
+    #[test]
+    fn late_bridge_matches_chronological_sessions() {
+        let mut db = Connection::open_in_memory().unwrap();
+        apply_migrations(&db).unwrap();
+        let events = [0, 60, 3000, 1500].map(|ts| IngestEvent {
+            ts: 86400 + ts,
+            path: format!("/{ts}"),
+            ..Default::default()
+        });
+        write_events_tx(&mut db, &events[..3]).unwrap();
+        db.execute("DELETE FROM raw_events WHERE ts=86400", [])
+            .unwrap();
+        write_events_tx(&mut db, &events[3..]).unwrap();
+        let result: (i64, i64, String, String) = db
+            .query_row(
+                "SELECT COUNT(*),SUM(pageviews),MIN(entry_path),MAX(exit_path) FROM sessions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(result, (1, 4, "/0".into(), "/3000".into()));
+    }
+
+    #[test]
+    fn interrupted_hour_can_be_retried_without_losing_visitors() {
+        let _guard = crate::agents::CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut db = Connection::open_in_memory().unwrap();
+        apply_migrations(&db).unwrap();
+        let event = IngestEvent {
+            ts: 86400,
+            ua_products: Some(vec!["GPTBot".into()]),
+            catalog_version: Some("old".into()),
+            ..Default::default()
+        };
+        write_events_tx(&mut db, &[event]).unwrap();
+        db.execute(
+            "INSERT INTO daily_visitors VALUES ('',?1,x'01',1)",
+            [utc_day(86400)],
+        )
+        .unwrap();
+        let opts = ReclassifyOptions {
+            retention_days: 0,
+            batch_size: 1,
+            ..Default::default()
+        };
+        let mut interrupted = ReclassifySession::new(opts.clone());
+        assert!(interrupted.step(&mut db).unwrap());
+        assert_eq!(interrupted.into_report().changed, 1);
+        let mut resumed = ReclassifySession::new(opts);
+        while resumed.step(&mut db).unwrap() {}
+        assert_eq!(resumed.into_report().changed, 1);
+        for table in ["sessions", "stats_hourly"] {
+            assert_eq!(
+                db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM daily_visitors", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn rollups_keep_verified_referrals_and_exact_status_exclusions() {
+        let mut db = Connection::open_in_memory().unwrap();
+        apply_migrations(&db).unwrap();
+        let people = [EventSource::Js, EventSource::Server].map(|source| IngestEvent {
+            ts: 86400,
+            source,
+            ai_referral: Some("ChatGPT".into()),
+            ..Default::default()
+        });
+        write_events_tx(&mut db, &people).unwrap();
+        let bots = [301, 304, 404, 403].map(|status| IngestEvent {
+            ts: 86400,
+            status,
+            traffic_kind: TrafficKind::AiCrawler,
+            basis: Some(ClassificationBasis::Declared),
+            ..Default::default()
+        });
+        write_events_tx(&mut db, &bots).unwrap();
+        for rebuild in [false, true] {
+            if rebuild {
+                super::super::reclassify::rebuild_hour_rollups(&mut db, "", 86400).unwrap();
+            }
+            assert_eq!(
+                db.query_row(
+                    "SELECT SUM(excluded_hits) FROM stats_ai_crawlers_hourly",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                2
+            );
+        }
+        db.execute("DELETE FROM raw_events", []).unwrap();
+        let report = super::super::query::query_site_report_auto(
+            &db,
+            "",
+            86400,
+            89999,
+            10,
+            &Default::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(report.overview.pageviews, 1);
+        assert_eq!(report.overview.ai_referral_views, 1);
+    }
 
     #[test]
     fn prune_old_raw_events_also_prunes_old_hourly_rollups() {

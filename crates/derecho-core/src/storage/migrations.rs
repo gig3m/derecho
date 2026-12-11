@@ -282,6 +282,32 @@ SET address_verified_hits = verified_hits,
     declared_hits = MAX(0, hits - verified_hits - spoofed_hits);
 "#;
 
+// Existing rollups cannot distinguish verified referrals or individual HTTP
+// statuses after raw retention. Backfill only evidence we still have.
+const V13_SCHEMA: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_raw_site_visitor_ts ON raw_events(site_id, visitor_hash, ts);
+ALTER TABLE stats_hourly ADD COLUMN verified_ai_referrals INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stats_ai_crawlers_hourly ADD COLUMN excluded_hits INTEGER NOT NULL DEFAULT 0;
+UPDATE stats_hourly AS h SET verified_ai_referrals = r.n
+FROM (
+    SELECT site_id, ts - ts % 3600 AS hour_ts, path, COUNT(*) AS n FROM raw_events
+    WHERE traffic_kind = 'human' AND source IN ('hybrid','js') AND event_name IS NULL
+      AND status < 500 AND ai_referral != ''
+    GROUP BY site_id, hour_ts, path
+) AS r WHERE h.site_id=r.site_id AND h.hour_ts=r.hour_ts AND h.path=r.path;
+-- Legacy NULL basis cannot distinguish impersonated rows inside a mixed
+-- bucket. Subtract only exclusions supported by unambiguous evidence.
+UPDATE stats_ai_crawlers_hourly AS h
+SET excluded_hits = MAX(r.known, r.n - h.impersonated_hits)
+FROM (
+    SELECT site_id, ts - ts % 3600 AS hour_ts, COALESCE(bot_name,'UnknownAI') AS name,
+           status / 100 * 100 AS class, COUNT(*) AS n, COUNT(basis) AS known FROM raw_events
+    WHERE traffic_kind='ai_crawler' AND COALESCE(basis,'declared') != 'impersonated'
+      AND ((status BETWEEN 300 AND 399 AND status != 304) OR status=404)
+    GROUP BY site_id, hour_ts, name, class
+) AS r WHERE h.site_id=r.site_id AND h.hour_ts=r.hour_ts AND h.bot_name=r.name AND h.status_class=r.class;
+"#;
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (2, V2_SCHEMA),
     (3, V3_SCHEMA),
@@ -294,6 +320,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (10, V10_SCHEMA),
     (11, V11_SCHEMA),
     (12, V12_SCHEMA),
+    (13, V13_SCHEMA),
 ];
 
 pub fn apply_migrations(conn: &Connection) -> rusqlite::Result<()> {
@@ -480,4 +507,46 @@ fn backfill_sessions_v6(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> 
         ])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_v12_backfills_once_from_retained_evidence() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(V1_SCHEMA).unwrap();
+        db.execute("INSERT INTO schema_migrations VALUES(1,0)", [])
+            .unwrap();
+        for &(version, sql) in MIGRATIONS.iter().take_while(|(v, _)| *v < 13) {
+            db.execute_batch(sql).unwrap();
+            db.execute("INSERT INTO schema_migrations VALUES(?1,0)", [version])
+                .unwrap();
+        }
+        db.execute_batch("INSERT INTO raw_events(site_id,ts,visitor_hash,path,status,traffic_kind,source,ai_referral,bot_name)
+            VALUES ('s',3601,x'01','/',200,'human','js','ChatGPT',NULL),
+                   ('s',3602,x'02','/',200,'human','server','ChatGPT',NULL),
+                   ('s',3603,x'03','/',304,'ai_crawler','server',NULL,'GPTBot'),
+                   ('s',3604,x'04','/',302,'ai_crawler','server',NULL,'GPTBot'),
+                   ('s',3605,x'05','/',404,'ai_crawler','server',NULL,'GPTBot'),
+                   ('s',3606,x'06','/',403,'ai_crawler','server',NULL,'GPTBot'),
+                   ('s',7201,x'07','/',404,'ai_crawler','server',NULL,'GPTBot'),
+                   ('s',7202,x'08','/',404,'ai_crawler','server',NULL,'GPTBot');
+            INSERT INTO stats_ai_crawlers_hourly(site_id,hour_ts,bot_name,status_class,hits,declared_hits,impersonated_hits)
+            VALUES('s',3600,'GPTBot',400,2,1,1), ('s',7200,'GPTBot',400,2,1,1);
+            INSERT INTO stats_hourly(site_id,hour_ts,path,pageviews) VALUES('s',3600,'/',2);
+            INSERT INTO stats_ai_crawlers_hourly(site_id,hour_ts,bot_name,status_class,hits,declared_hits)
+            VALUES('s',3600,'GPTBot',300,2,2);").unwrap();
+        apply_migrations(&db).unwrap();
+        apply_migrations(&db).unwrap();
+        for sql in [
+            "SELECT verified_ai_referrals FROM stats_hourly",
+            "SELECT excluded_hits FROM stats_ai_crawlers_hourly WHERE status_class=300",
+            "SELECT excluded_hits FROM stats_ai_crawlers_hourly WHERE hour_ts=7200",
+            "SELECT 1-excluded_hits FROM stats_ai_crawlers_hourly WHERE hour_ts=3600 AND status_class=400",
+        ] {
+            assert_eq!(db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        }
+    }
 }
