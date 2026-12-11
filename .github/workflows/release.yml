@@ -29,6 +29,43 @@ jobs:
           fi
           echo "Verified tag ${GITHUB_REF_NAME} matches Cargo.toml version ${CARGO_VER}"
 
+  docs-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check whether DERECHO_DEV_READ_TOKEN is available
+        id: token
+        env:
+          READ_TOKEN: ${{ secrets.DERECHO_DEV_READ_TOKEN }}
+        run: |
+          if [ -n "$READ_TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DERECHO_DEV_READ_TOKEN unavailable (fork PR); skipping cross-repo docs-check"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.available == 'true'
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.available == 'true'
+        with:
+          repository: gig3m/derecho.dev
+          ref: main
+          path: derecho-dev
+          token: ${{ secrets.DERECHO_DEV_READ_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.token.outputs.available == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.token.outputs.available == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.token.outputs.available == 'true'
+        with:
+          node-version: "22"
+      - name: Build derecho and run one-way docs gate
+        if: steps.token.outputs.available == 'true'
+        run: |
+          cargo build --bin derecho
+          node derecho-dev/scripts/check-docs.mjs --binary target/debug/derecho --mode=pr
+
   release:
     needs: check
     if: startsWith(github.ref, 'refs/tags/v')
