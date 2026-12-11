@@ -574,6 +574,12 @@ impl Config {
             agent.validate().map_err(ConfigError::Validation)?;
         }
         if self.mode == Mode::Agent {
+            let max = crate::wire::MAX_BATCH_EVENTS;
+            if !(1..=max).contains(&self.agent.batch_size) {
+                return Err(ConfigError::Validation(format!(
+                    "agent.batch_size must be between 1 and {max}"
+                )));
+            }
             if self.agent.hub_url.trim().is_empty() {
                 return Err(ConfigError::Validation(
                     "agent.hub_url is required in agent mode".to_string(),
@@ -760,8 +766,13 @@ site_id = "derecho"
 path = "/var/log/nginx/derecho.log"
 format = "nginx_combined"
 "#;
-        let cfg: Config = toml::from_str(toml_ok).unwrap();
+        let mut cfg: Config = toml::from_str(toml_ok).unwrap();
         assert_eq!(cfg.agent.sources[0].default_site_id, "derecho");
+
+        for size in [0, 5001] {
+            cfg.agent.batch_size = size;
+            assert!(cfg.validate().is_err());
+        }
 
         let toml_typo = r#"
 mode = "agent"

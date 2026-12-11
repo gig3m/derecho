@@ -1,3 +1,4 @@
+pub const MAX_BATCH_EVENTS: usize = 5_000;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -122,15 +122,7 @@ pub fn enrich_hit(
         .event_name
         .map(|e| e.trim().chars().take(64).collect::<String>())
         .filter(|e| !e.is_empty());
-    if normalized_event.is_none()
-        && hit.ignore_paths.iter().any(|p| {
-            if let Some(prefix) = p.strip_suffix('*') {
-                path.starts_with(prefix)
-            } else {
-                path == *p
-            }
-        })
-    {
+    if normalized_event.is_none() && ignored_page(&path, hit.ignore_paths) {
         return None;
     }
 
@@ -355,9 +347,40 @@ pub fn build_client_event(
     )
 }
 
+pub fn ignored_page(path: &str, rules: &[String]) -> bool {
+    rules.iter().any(|p| {
+        p.strip_suffix('*')
+            .map_or(path == p, |prefix| path.starts_with(prefix))
+    })
+}
+
+/// Edge bridges cannot see the site's configuration. Apply the same rule
+/// at the hub, including the explicit custom-event exception.
+pub fn accepts_batch_event(event: &IngestEvent, rules: &[String]) -> bool {
+    event
+        .event_name
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty())
+        || rules.is_empty()
+        || !ignored_page(&normalize_path_and_utm(&event.path).0, rules)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_ignores_normalized_page_but_keeps_named_events() {
+        for path in ["/private/", "/private?foo=1"] {
+            let mut ev = IngestEvent {
+                path: path.into(),
+                ..Default::default()
+            };
+            let rules = vec!["/private".into()];
+            assert!(!accepts_batch_event(&ev, &rules));
+            ev.event_name = Some("signup".into());
+            assert!(accepts_batch_event(&ev, &rules));
+        }
+    }
 
     #[test]
     fn prefers_rightmost_untrusted_xff_over_spoofed_x_real_ip() {

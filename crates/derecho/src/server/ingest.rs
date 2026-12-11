@@ -46,7 +46,7 @@ fn authorize_agent(state: &AppState, headers: &HeaderMap) -> bool {
         .any(|t| derecho_core::auth::constant_time_eq(t.as_bytes(), token.as_bytes()))
 }
 
-const MAX_BATCH_EVENTS: usize = 5_000;
+use derecho_core::wire::MAX_BATCH_EVENTS;
 const MAX_PATH_BYTES: usize = 2048;
 const MAX_FIELD_BYTES: usize = 256;
 const MAX_SEEN_BATCHES: usize = 8_192;
@@ -338,11 +338,15 @@ pub async fn handle_batch(
         }
     }
 
-    // Drop events for unconfigured site IDs so rogue/misconfigured agents cannot pollute storage.
+    // Drop events for ignored paths or unconfigured site IDs so rogue/misconfigured agents cannot pollute storage.
     let valid_events: Vec<_> = payload
         .events
         .into_iter()
-        .filter(|ev| state.catalog.has_site(&ev.site_id))
+        .filter(|ev| {
+            state.catalog.site_by_id(&ev.site_id).is_some_and(|site| {
+                derecho_core::client::accepts_batch_event(ev, &site.ignore_paths)
+            })
+        })
         .map(|mut ev| {
             sanitize_batch_event(&mut ev);
             ev
@@ -353,7 +357,7 @@ pub async fn handle_batch(
         tracing::warn!(
             agent_id = %payload.agent_id,
             rejected = rejected_sites,
-            "dropped agent batch events for unconfigured site IDs"
+            "dropped agent batch events for ignored paths or unconfigured site IDs"
         );
     }
     let count = valid_events.len();

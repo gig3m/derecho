@@ -186,12 +186,13 @@ pub async fn run_doctor(
     if cfg.mode == Mode::Agent {
         match LocalSpool::open(&cfg.agent.spool_path, cfg.agent.spool_max_mb) {
             Ok(spool) => {
-                let depth = spool.depth().unwrap_or(0);
+                let depth = spool.depth()?;
+                let quarantined = spool.quarantined()?;
                 checks.push(CheckItem {
                     name: "agent_spool".into(),
                     ok: true,
                     detail: format!(
-                        "spool OK at {} ({depth} pending events)",
+                        "spool OK at {} ({depth} pending events, {quarantined} quarantined)",
                         cfg.agent.spool_path.display()
                     ),
                 });

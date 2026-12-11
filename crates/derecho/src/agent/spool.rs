@@ -1,7 +1,13 @@
 use derecho_core::wire::IngestEvent;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::Mutex;
+
+pub struct Shipment {
+    pub rows: Vec<(i64, IngestEvent)>,
+    pub depth: u64,
+    pub version: String,
+}
 
 pub struct LocalSpool {
     conn: Mutex<Connection>,
@@ -26,6 +32,15 @@ impl LocalSpool {
                  bytes INTEGER NOT NULL,
                  payload TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS shipment (
+                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                 max_id INTEGER NOT NULL,
+                 depth INTEGER NOT NULL,
+                 version TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS quarantined (id INTEGER PRIMARY KEY);
+             CREATE TRIGGER IF NOT EXISTS cleanup_quarantined AFTER DELETE ON spool
+                 BEGIN DELETE FROM quarantined WHERE id = OLD.id; END;
              CREATE TABLE IF NOT EXISTS checkpoints (
                  path TEXT PRIMARY KEY,
                  inode INTEGER NOT NULL,
@@ -83,50 +98,118 @@ impl LocalSpool {
         Ok(events.len())
     }
 
-    pub fn peek_batch(&self, limit: usize) -> rusqlite::Result<Vec<(i64, IngestEvent)>> {
-        let conn = self.conn.lock().expect("spool lock poisoned");
-        let mut stmt = conn.prepare("SELECT id, payload FROM spool ORDER BY id ASC LIMIT ?1")?;
-        let mut rows = stmt.query([limit as i64])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let payload: String = row.get(1)?;
-            if let Ok(ev) = serde_json::from_str::<IngestEvent>(&payload) {
-                out.push((id, ev));
+    /// Persist the exact retry boundary before sending. A config change on
+    /// restart must not split an already accepted batch whose ACK was lost.
+    pub fn claim_batch(&self, limit: usize) -> rusqlite::Result<Shipment> {
+        let mut conn = self.conn.lock().expect("spool lock poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM shipment WHERE NOT EXISTS
+            (SELECT 1 FROM spool WHERE id <= shipment.max_id AND id NOT IN quarantined)",
+            [],
+        )?;
+        let pinned: Option<(i64, u64, String)> = tx
+            .query_row("SELECT max_id,depth,version FROM shipment", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let (end, count) = pinned
+            .as_ref()
+            .map_or((i64::MAX, limit as i64), |(id, _, _)| (*id, -1));
+        let mut rows = Vec::new();
+        let mut invalid = Vec::new();
+        {
+            let mut stmt=tx.prepare("SELECT id,payload FROM spool WHERE id<=?1 AND id NOT IN quarantined ORDER BY id LIMIT ?2")?;
+            let mut cursor = stmt.query(params![end, count])?;
+            while let Some(row) = cursor.next()? {
+                let id: i64 = row.get(0)?;
+                let payload: String = row.get(1)?;
+                match serde_json::from_str(&payload) {
+                    Ok(event) => rows.push((id, event)),
+                    Err(_) => invalid.push(id),
+                }
             }
         }
-        Ok(out)
+        for id in invalid {
+            tx.execute("INSERT INTO quarantined VALUES(?1)", [id])?;
+            tracing::error!(id, "unreadable event quarantined in bounded spool");
+        }
+        // Freeze metadata too. A larger depth on retry could otherwise turn
+        // an accepted request with a lost ACK into a 413 and split it.
+        let (depth, version) = if let Some((_, depth, version)) = pinned {
+            (depth, version)
+        } else {
+            let version = env!("CARGO_PKG_VERSION").to_owned();
+            let mut depth = 0u64;
+            if let Some((id, _)) = rows.last() {
+                depth = tx.query_row(
+                    "SELECT COUNT(*) FROM spool WHERE id>?1 AND id NOT IN quarantined",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO shipment VALUES(1,?1,?2,?3)",
+                    params![id, depth, version],
+                )?;
+            }
+            (depth, version)
+        };
+        tx.commit()?;
+        Ok(Shipment {
+            rows,
+            depth,
+            version,
+        })
     }
 
-    pub fn peek_batch_up_to(
-        &self,
-        max_id: i64,
-        limit: usize,
-    ) -> rusqlite::Result<Vec<(i64, IngestEvent)>> {
-        let conn = self.conn.lock().expect("spool lock poisoned");
-        let mut stmt =
-            conn.prepare("SELECT id, payload FROM spool WHERE id <= ?1 ORDER BY id ASC LIMIT ?2")?;
-        let mut rows = stmt.query([max_id, limit as i64])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let payload: String = row.get(1)?;
-            if let Ok(ev) = serde_json::from_str::<IngestEvent>(&payload) {
-                out.push((id, ev));
-            }
+    /// Only a definitive 413 allows changing a retry boundary. Quarantine
+    /// individual rejections within the same bounded FIFO for inspection.
+    pub fn reject_oversized(&self, max_id: i64, smaller: Option<i64>) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().expect("spool lock poisoned");
+        let tx = conn.transaction()?;
+        if let Some(id) = smaller {
+            tx.execute(
+                "UPDATE shipment SET max_id=?1, depth=(SELECT COUNT(*) FROM spool WHERE id>?1 AND id NOT IN quarantined) WHERE max_id=?2",
+                params![id, max_id],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO quarantined SELECT id FROM spool WHERE id=?1",
+                [max_id],
+            )?;
+            tx.execute("DELETE FROM shipment WHERE max_id=?1", [max_id])?;
         }
-        Ok(out)
+        tx.commit()
     }
 
     pub fn ack_up_to(&self, max_id: i64) -> rusqlite::Result<usize> {
-        let conn = self.conn.lock().expect("spool lock poisoned");
-        conn.execute("DELETE FROM spool WHERE id <= ?1", [max_id])
+        let mut conn = self.conn.lock().expect("spool lock poisoned");
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM spool WHERE id <= ?1 AND id NOT IN quarantined",
+            [max_id],
+        )?;
+        tx.execute("DELETE FROM shipment WHERE max_id=?1", [max_id])?;
+        tx.commit()?;
+        Ok(n)
     }
 
     pub fn depth(&self) -> rusqlite::Result<u64> {
         let conn = self.conn.lock().expect("spool lock poisoned");
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM spool", [], |r| r.get(0))?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM spool WHERE id NOT IN quarantined",
+            [],
+            |r| r.get(0),
+        )?;
         Ok(count.max(0) as u64)
+    }
+
+    pub fn quarantined(&self) -> rusqlite::Result<u64> {
+        self.conn.lock().expect("spool lock poisoned").query_row(
+            "SELECT COUNT(*) FROM quarantined",
+            [],
+            |r| r.get(0),
+        )
     }
 
     /// Return current spool byte utilization as a percentage (0..=100) of `max_bytes`.
@@ -175,6 +258,54 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn unreadable_event_does_not_block_valid_rows() {
+        let spool = LocalSpool::open(":memory:", 1).unwrap();
+        spool
+            .conn
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO spool(bytes,payload) VALUES(1,'{')", [])
+            .unwrap();
+        spool.push_events(&[IngestEvent::default()]).unwrap();
+        let batch = spool.claim_batch(10).unwrap();
+        assert_eq!(batch.rows.len(), 1);
+        spool.ack_up_to(batch.rows[0].0).unwrap();
+        assert_eq!(spool.depth().unwrap(), 0);
+        assert_eq!(spool.quarantined().unwrap(), 1);
+    }
+
+    #[test]
+    fn retry_survives_restart_and_413_does_not_block_later_rows() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("retry.db");
+        let spool = LocalSpool::open(&path, 5).unwrap();
+        spool
+            .push_events(&[IngestEvent::default(), IngestEvent::default()])
+            .unwrap();
+        let first = spool.claim_batch(10).unwrap().rows;
+        spool.push_events(&[IngestEvent::default()]).unwrap();
+        drop(spool);
+        let spool = LocalSpool::open(path, 5).unwrap();
+        assert_eq!(spool.claim_batch(1).unwrap().depth, 0);
+        assert_eq!(spool.claim_batch(1).unwrap().rows.len(), 2);
+        assert_eq!(
+            spool.claim_batch(10).unwrap().rows.last().unwrap().0,
+            first[1].0
+        );
+        spool
+            .reject_oversized(first[1].0, Some(first[0].0))
+            .unwrap();
+        assert_eq!(spool.claim_batch(10).unwrap().rows.len(), 1);
+        spool.reject_oversized(first[0].0, None).unwrap();
+        let rest = spool.claim_batch(10).unwrap().rows;
+        assert_eq!(rest.len(), 2);
+        assert_eq!(spool.ack_up_to(rest[1].0).unwrap(), 2);
+        assert!(spool.claim_batch(10).unwrap().rows.is_empty());
+        assert_eq!(spool.depth().unwrap(), 0);
+        assert_eq!(spool.quarantined().unwrap(), 1);
+    }
+
+    #[test]
     fn spool_push_peek_ack_and_checkpoint_roundtrip() {
         let dir = tempdir().unwrap();
         let spool = LocalSpool::open(dir.path().join("spool.db"), 5).unwrap();
@@ -207,7 +338,7 @@ mod tests {
         };
         spool.push_events(&[ev.clone(), ev]).unwrap();
         assert_eq!(spool.depth().unwrap(), 2);
-        let batch = spool.peek_batch(10).unwrap();
+        let batch = spool.claim_batch(10).unwrap().rows;
         assert_eq!(batch.len(), 2);
         spool.ack_up_to(batch.last().unwrap().0).unwrap();
         assert_eq!(spool.depth().unwrap(), 0);
