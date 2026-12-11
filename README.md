@@ -4,15 +4,16 @@
 
 <h1 align="center">derecho/</h1>
 
-<p align="center"><strong>Complete analytics that live beside your site.</strong></p>
+<p align="center"><strong>See who's really reading your site.</strong></p>
 
 <p align="center">
-  One <strong>~8 MB</strong> static Rust binary. <strong>~10 MiB of live RAM.</strong> No extra VPS, no ClickHouse, no Postgres, no Docker Compose stack.<br />
-  Installed by your coding agent in 60 seconds, operated Day-2 over a built-in <strong>14-tool read-write MCP server</strong> with zero SSH.
+  Cookieless Rust web analytics that separates people, AI assistants, crawlers, and scrapers using your server logs and a 1 KB first-party script — with the verification basis shown for every hit.<br />
+  One <strong>~8 MB</strong> static binary with embedded SQLite beside your site, or <a href="https://app.derecho.dev/register">Derecho Cloud</a> with no server.
 </p>
 
 <p align="center">
   <a href="https://derecho.dev/docs">Docs &amp; Quickstart</a> ·
+  <a href="https://derecho.dev/docs/metrics">Metrics &amp; Signals</a> ·
   <a href="https://derecho.dev/llms.txt">llms.txt</a> ·
   <a href="docs/AGENT_INSTALL.md">Agent Install Prompts</a> ·
   <strong>AGPL-3.0-only</strong>
@@ -26,17 +27,16 @@
 
 ## Why `derecho`?
 
-1. **Runs right beside your website — no extra VPS.**
-   Plausible Community Edition recommends 2 GB+ RAM (Elixir + ClickHouse + PostgreSQL in Docker). Umami requires Node.js 20+ and PostgreSQL (typically a 1 GB+ VPS). `derecho` is a single static musl binary (~8 MB) with embedded WAL SQLite and `mmap` auto-updating GeoIP/ASN that runs at **~10 MiB RSS** on the exact same $4–$10 box already serving your site — or scales into a multi-server fleet (`agent` + `server`) using the exact same binary.
-2. **Built for the AI-native developer.**
-   - **Day-1 (Install):** Copy-paste one prompt from [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) into Claude Code, Codex, Antigravity, or Cursor. Every step has deterministic JSON verification (`derecho doctor --json`, `derecho test-hit --json`, `POST /api/v1/probe`).
-   - **Day-2 (Zero SSH):** Keep boot and auth config strictly read-only in `server.toml`, while adding sites, conversion goals, Discord/HMAC webhooks, and one-time password setup links live via **14 MCP tools** (`POST /mcp`) or `/settings` — zero SSH, zero restarts.
-3. **The complete picture — real humans, verified AI crawlers, and server traffic.**
-   JS-only trackers miss ad-blocked browsers and are blind to AI crawlers. Raw log analyzers count every scraper and cloud probe as a "visitor." Because `derecho` sits right beside Nginx/Caddy, it brings both layers together cleanly:
-   - **Pageviews, Visitors & Sessions** are strictly **browser-verified** (confirmed by an optional **1.1 KB gzipped** first-party `fetch keepalive` beacon at `/_d.js` that avoids default third-party blocklists, while server logs still capture blocked requests separately).
-   - **Log requests** are tracked separately and split into `unverified` vs. `automated` via offline ASN datacenter filtering and SPA-safe burst-scanner detection.
-   - **AI crawlers** (`GPTBot`, `OAI-SearchBot`, `ChatGPT-User`, `PerplexityBot`, `Perplexity-User`) are **verified against daily-synced official IP CIDRs** to flag spoofed User-Agents (with Anthropic's published IP ranges checked without false-positive spoofing), alongside first-class **AI answer-engine referrals**.
-   - **Privacy by architecture:** cookieless ephemeral daily salts rotated at UTC midnight, and in first-party agent mode (`agent.listen`), **raw visitor IPs never leave your web server**.
+1. **People, AI assistants, crawlers, and noise — separated with the basis shown.**
+   Script-only trackers are blind to crawlers and assistants that never run JavaScript. Raw log parsers count every scraper and datacenter probe as a visitor. Because `derecho` combines server logs with an optional **1.1 KB gzipped** first-party `/_d.js` beacon, it separates every audience cleanly:
+   - **Verified AI identity:** Web Bot Auth Ed25519 signatures (**Signed**), daily-synced official provider CIDRs for OpenAI, Perplexity, and Anthropic (**IP Verified**), and a signed agent catalog (**Declared**). Spoofed AI User-Agents from unauthorized IPs are flagged as **Impersonated** and kept out of AI totals.
+   - **Clean human metrics:** Pageviews, visitors, sessions, goals, and ordered funnels are browser-confirmed when `/_d.js` is active, with server-only requests, datacenter traffic, and burst scanners tracked separately.
+   - **Privacy by architecture:** Zero cookies, ephemeral daily salts rotated at UTC midnight, and in first-party agent or edge mode, **raw visitor IPs never leave your origin**.
+2. **Lives beside your site — no extra VPS or database.**
+   Plausible CE recommends 2 GB+ RAM (Elixir + ClickHouse + Postgres). Umami needs Node.js + Postgres. `derecho` is a single static musl binary (**~8 MB**) with embedded WAL SQLite and offline auto-updating GeoIP/ASN that runs beside Nginx or Caddy on the VPS already serving your site — or scales across a multi-server fleet (`agent` + `server`) and serverless edge hosts (`@derecho/edge`).
+3. **Built for coding agents.**
+   - **Day-1 (Install):** Paste one prompt from [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md) into Claude Code, Codex, Antigravity, or Cursor. Every step has deterministic JSON verification (`derecho doctor --json`, `derecho test-hit --json`, `POST /api/v1/probe`).
+   - **Day-2 (Zero SSH):** Keep boot and auth config read-only in `server.toml`, while managing sites, goals, webhooks, and one-time password links live over MCP (`POST /mcp`) or `/settings` with zero restarts.
 
 ---
 
@@ -44,27 +44,25 @@
 
 | Capability | **`derecho`** | **Plausible (Self-Hosted)** | **Umami** | **GA4** | **GoAccess** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Runtime Footprint** | **1 binary (~8 MB), ~10 MiB RSS** | Elixir + ClickHouse + Postgres (2 GB+ RAM rec.) | Node.js 20+ + Postgres (1 GB+ VPS typical) | SaaS (heavy JS) | CLI / log parser |
-| **Needs Its Own VPS?** | **No** — runs beside your site | Usually yes | Usually yes | SaaS | No |
-| **JS Beacon Size** | **1.1 KB gzipped** (optional, first-party `/_d.js`) | ~1–2 KB | ~2 KB | ~45+ KB | None |
-| **Complete Browser + Server + AI Split** | **Yes** (6 collection vectors) | JS-only | JS-only | JS-only | Logs-only |
-| **AI Crawler Verification (Live CIDRs)** | **Yes** (OpenAI & Perplexity daily-synced, flags spoofs) | No | No | No | No |
-| **Built-in MCP Server** | **Yes (14 read + write tools)** | Community / read-only | Read-only | No | No |
-| **Auto-Updating Offline GeoIP + ASN** | **Yes (zero-restart hot swap)** | Manual / MaxMind key | Manual | N/A | Manual |
-| **Cookies / localStorage** | **None (cookieless daily salts)** | None | None | Cookies | None |
+| **Sees AI Crawlers & Assistants** | **Yes** (server logs + edge) | Referrals only | Referrals only | No | Raw log lines |
+| **AI Identity Verification** | **Signed (Web Bot Auth) + live CIDRs + catalog** (flags spoofs) | No | No | No | No |
+| **Browser + Server Hybrid** | **Yes** (10s dedup window) | JS-only | JS-only | JS-only | Logs-only |
+| **Cookies / Consent Banner** | **None** (ephemeral daily salts) | None | None | Cookies | None |
+| **First-Party JS Beacon** | **1.1 KB gzipped** (`/_d.js`, optional) | ~1–2 KB | ~2 KB | ~45+ KB | None |
+| **Runtime & Extra Server** | **~8 MB static binary + SQLite** (no extra VPS) | Elixir + ClickHouse + Postgres (2 GB+ RAM) | Node.js + Postgres (~1 GB VPS) | SaaS | CLI / log parser |
+| **Built-in MCP Server** | **Yes** (read + write) | Community / read-only | Read-only | No | No |
 
 ---
 
-## One Binary, Six Collection Vectors
+## Three Deployment Paths
 
-| Vector | How it works | Best for |
+| Path | How it works | Best for |
 | :--- | :--- | :--- |
-| **1. Logs-only** | `derecho agent` tails Nginx/Caddy logs (no JS) — tracks **Log requests** & **AI crawlers** cleanly | APIs, docs, download hosts, zero-frontend-touch servers |
-| **2. JS-only (Hub)** | Static site loads `<script defer src="https://hub/d.js" data-site="...">` (1.1 KB gzipped) | Static hosts where you can't run edge middleware |
-| **3. Hybrid via Hub** | `derecho agent` tails logs + browser loads hub `/d.js`; deduplicated into `Verified` views | Fast multi-server rollout without proxy changes |
-| **4. First-Party Agent (`agent.listen`)** | `derecho agent` tails logs **and** serves `/_d.js` + `/_d` locally behind Nginx/Caddy | Ad-blocker resilience, offline JS spooling, **raw IPs never leave the origin box** |
-| **5. Standalone** | Single binary runs local tailers + local `/_d.js` + SQLite + dashboard on one box | Single-VPS self-hosting (Vector #4 out of the gate) |
-| **6. Edge Middleware (`@derecho/edge`)** | Zero-dependency Web-Standards middleware serves `/_d.js` + `/_d` and ships edge hits via `waitUntil` | Cloudflare Workers/Pages, Vercel Edge, Netlify Edge (0 ms latency, zero raw IPs leaving the edge) |
+| **1. One server (`standalone`)** | Single binary runs local Nginx/Caddy log tailers + local first-party `/_d.js` & `/_d` + SQLite + dashboard on one box | Single-VPS self-hosting: no extra server, zero cookies, raw IPs never leave the box |
+| **2. Many servers (Hub + First-Party Agent)** | `derecho agent` on each origin tails logs and serves local `/_d.js` + `/_d`, shipping hashed batches to a self-hosted hub or Derecho Cloud | Multi-server fleets: ad-block resilient, offline spooling during outages, raw IPs never leave the origin *(log-only mode also supported for APIs/file hosts)* |
+| **3. No server / Edge (`@derecho/edge`)** | Zero-dependency Web-Standards middleware serves `/_d.js` + `/_d` and ships edge hits via `waitUntil` | Cloudflare Workers/Pages, Vercel Edge Middleware, Netlify Edge Functions (0 ms latency, no VPS to manage) |
+
+*(Fallback: static hosts that cannot run edge middleware can still load hub-hosted `/d.js`, without server-side crawler visibility.)*
 
 ---
 
@@ -146,7 +144,7 @@ Existing TOML users who want to move sites, goals, and webhooks into SQLite can 
 ## Goals, Webhooks & Auto-Updates
 
 - **Goals & Funnels:** Match either custom JS events (`event = "signup"`) or path prefixes (`path = "/pricing"`), defined in `server.toml` (`[[sites.goals]]`, `[[sites.funnels]]`) or added live via MCP / `/settings`.
-- **Open-core boundary:** Single-player analytics (including goals, ordered funnels, briefing splits, AI crawlers, and the 14-tool MCP server) live in this AGPL-3.0 binary. [Derecho Cloud](https://app.derecho.dev/register) (Private Beta) runs the same core engine as a managed multi-tenant service with team workspaces, passphrase-protected share links, scheduled email digests, and extended retention.
+- **Open-core boundary:** Single-player analytics (goals, ordered funnels, audience splits, AI verification, and the built-in MCP server) live in this AGPL-3.0 binary. [Derecho Cloud](https://app.derecho.dev/register) (Private Beta) runs the same core engine as a managed service with edge collection (Cloudflare, Vercel, Netlify — no VPS required) and the live agent catalog (30 days ahead of the public feed), alongside team workspaces, share links, and digests.
 - **Webhooks:** Non-blocking per-endpoint workers for `goal_hit`, `agent_offline`, `agent_recovered`, and `5xx_spike`. Discord webhook URLs auto-format as color-coded rich embeds; generic endpoints receive JSON with `X-Derecho-Signature: sha256=<hex>`.
 - **Auto-updating enrichment & signed agent catalog:** With `auto_update_geoip = true` and `auto_update_catalog = true` (both default), `derecho` refreshes DB-IP City/ASN Lite monthly, fetches the minisign-verified public agent catalog (`https://dl.derecho.dev/catalog/latest.json`, CC BY 4.0, 30 days behind Derecho Cloud's live feed) and Web Bot Auth Ed25519 key directories daily, triggers reclassification automatically when `classification_hash` changes, and syncs both catalog and official IP ranges to agents via `GET /ingest/v1/catalog` and `GET /ingest/v1/bot-ips` with zero restarts. Site owners can layer custom agents in `server.toml` (`[[server.custom_agents]]`).
 
