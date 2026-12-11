@@ -36,12 +36,16 @@ jobs:
         id: token
         env:
           READ_TOKEN: ${{ secrets.DERECHO_DEV_READ_TOKEN }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork == true }}
         run: |
           if [ -n "$READ_TOKEN" ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
-          else
+          elif [ "$IS_FORK" = "true" ]; then
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::DERECHO_DEV_READ_TOKEN unavailable (fork PR); skipping cross-repo docs-check"
+            echo "::notice::DERECHO_DEV_READ_TOKEN unavailable on fork PR; skipping cross-repo docs-check"
+          else
+            echo "::error::DERECHO_DEV_READ_TOKEN is missing or unset on a non-fork event"
+            exit 1
           fi
       - uses: actions/checkout@v4
         if: steps.token.outputs.available == 'true'
@@ -67,7 +71,7 @@ jobs:
           node derecho-dev/scripts/check-docs.mjs --binary target/debug/derecho --mode=pr
 
   release:
-    needs: check
+    needs: [check, docs-check]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
