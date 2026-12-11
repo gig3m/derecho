@@ -150,7 +150,7 @@
     });
   }
 
-  // 3b. Format byte counts in AI crawlers table
+  // 3b. Format byte counts in AI requests table
   document.querySelectorAll("[data-bytes]").forEach((el) => {
     const b = Number(el.dataset.bytes || "0");
     if (b >= 1024 * 1024) el.textContent = `${(b / (1024 * 1024)).toFixed(1)} MB`;
@@ -490,7 +490,8 @@
   const chartHours = Number(canvas.dataset.hours || "24") || 24;
   const isDailyAxis = chartHours > 48;
   const isDailyTip = chartHours > 720;
-  const data = densifySeries(JSON.parse(canvas.dataset.series || "[]"), chartHours);
+  const overviewSeries = JSON.parse(canvas.dataset.series || "[]");
+  let data = densifySeries(overviewSeries, chartHours);
   if (!data.length) return;
 
   const axisFmt =
@@ -552,12 +553,12 @@
     const isSingle = canvas.dataset.single === "true";
     const gridColor = getVar("--border") || "#c7cbd3";
     const mutedColor = getVar("--text-muted") || "#525763";
-    const primaryColor = isAiTone
+    const primaryColor = canvas.dataset.tone === "assistant" ? getVar("--ok") : isAiTone
       ? getVar("--ai") || "#2563eb"
       : isReqMode
       ? getVar("--bot") || "#64748b"
       : getVar("--human") || "#e04f00";
-    const primaryFill = isAiTone
+    const primaryFill = canvas.dataset.tone === "assistant" ? getVar("--ok-fill") : isAiTone
       ? "rgba(37, 99, 235, 0.14)"
       : isReqMode
       ? "rgba(100, 116, 139, 0.14)"
@@ -720,10 +721,10 @@
         tooltip.innerHTML =
           `<div class="tt-time">${fmtTooltip(pt.hour_ts)}</div>` +
           `<div class="tt-row"><span>${primaryLabel}</span><strong>${(pt.pageviews || 0).toLocaleString()}</strong></div>` +
-          `<div class="tt-row"><span>AI crawlers</span><strong>${(pt.ai_crawler_hits || 0).toLocaleString()}</strong></div>` +
+          `<div class="tt-row"><span>AI requests</span><strong>${(pt.ai_crawler_hits || 0).toLocaleString()}</strong></div>` +
           `<div class="tt-row"><span>Automated requests</span><strong>${(pt.bot_hits || 0).toLocaleString()}</strong></div>`;
         if (announce) {
-          srStatus.textContent = `${fmtTooltip(pt.hour_ts)}: ${primaryLabel} ${(pt.pageviews || 0).toLocaleString()}, AI crawlers ${(pt.ai_crawler_hits || 0).toLocaleString()}`;
+          srStatus.textContent = `${fmtTooltip(pt.hour_ts)}: ${primaryLabel} ${(pt.pageviews || 0).toLocaleString()}, AI requests ${(pt.ai_crawler_hits || 0).toLocaleString()}`;
         }
       }
       tooltip.classList.add("visible");
@@ -780,25 +781,28 @@
     });
   }
 
-  // Persist Insight panel collapsed/expanded state across reloads.
-  const insightPanel = document.getElementById("insight-panel");
-  if (insightPanel) {
-    try {
-      if (window.localStorage.getItem("derecho_insights_open") === "0") {
-        insightPanel.removeAttribute("open");
-      }
-    } catch (_) {
-      // ignore storage errors in private browsing
-    }
-    insightPanel.addEventListener("toggle", () => {
-      try {
-        window.localStorage.setItem(
-          "derecho_insights_open",
-          insightPanel.hasAttribute("open") ? "1" : "0"
-        );
-      } catch (_) {
-        // ignore storage errors
-      }
-    });
+  const readers = document.querySelectorAll("[data-reader]");
+  if (readers.length) {
+    const legend = document.getElementById("chart-legend");
+    const original = [...legend.childNodes];
+    const single = canvas.dataset.single === "true";
+    const roles = new Map(JSON.parse(canvas.dataset.roles).map(row => [row.hour_ts, row]));
+    const labels = {people: canvas.dataset.mode === "requests" ? "Unverified requests" : "Pageviews",
+      assistants: "Assistant fetches", crawlers: "Crawler requests"};
+    readers.forEach(button => button.addEventListener("click", () => {
+      const selected = button.getAttribute("aria-pressed") === "true" ? null : button.dataset.reader;
+      readers.forEach(b => b.setAttribute("aria-pressed", String(b.dataset.reader === selected)));
+      canvas.dataset.single = String(single || !!selected);
+      canvas.dataset.tone = selected === "assistants" ? "assistant" : selected === "crawlers" ? "ai" : "";
+      canvas.dataset.primaryLabel = labels[selected] || "";
+      if (selected) legend.replaceChildren(labels[selected]);
+      else legend.replaceChildren(...original);
+      const series = !selected || selected === "people" ? overviewSeries : overviewSeries.map(pt => ({
+        hour_ts: pt.hour_ts, pageviews: roles.get(pt.hour_ts)?.[selected] || 0
+      }));
+      data = densifySeries(series, chartHours);
+      tooltip?.classList.remove("visible");
+      renderChart(-1);
+    }));
   }
 })();

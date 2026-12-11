@@ -1,7 +1,9 @@
+mod readership;
 use crate::agents::{AgentRole, role_for_agent};
 use crate::config::GoalConfig;
 use crate::hash::utc_day;
 use crate::wire::ClassificationBasis;
+pub use readership::*;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -62,7 +64,7 @@ pub struct TopReferrer {
     pub hits: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct AiCrawlerStat {
     pub bot_name: String,
     #[serde(default)]
@@ -468,6 +470,8 @@ pub struct SiteReport {
     pub goals: Vec<GoalStat>,
     #[serde(default)]
     pub audience: AudienceSplit,
+    #[serde(default)]
+    pub readership: Readership,
     #[serde(default)]
     pub changes: Vec<ChangeFinding>,
     #[serde(default)]
@@ -1432,7 +1436,7 @@ pub fn query_site_report_filtered(
             top_pages: query_top_pages(conn, site_id, cur_from, to_ts, limit)?,
             error_pages: query_error_pages(conn, site_id, cur_from, to_ts, limit, filter)?,
             top_referrers: query_top_referrers(conn, site_id, cur_from, to_ts, limit)?,
-            ai_crawlers: query_ai_crawlers(conn, site_id, cur_from, to_ts, limit)?,
+            ai_crawlers: vec![],
             top_events: query_top_events(conn, site_id, cur_from, to_ts, limit)?,
             geo: query_geo(conn, site_id, cur_from, to_ts, limit)?,
             geo_locations: query_geo_locations(conn, site_id, cur_from, to_ts, limit)?,
@@ -1442,13 +1446,13 @@ pub fn query_site_report_filtered(
             campaigns: query_campaigns(conn, site_id, cur_from, to_ts, limit)?,
             goals: vec![],
             audience: AudienceSplit::default(),
+            readership: Readership::default(),
             changes: vec![],
             annotations: vec![],
             funnels: vec![],
             agents: query_agents_for_site(conn, site_id)?,
         };
-        report.audience =
-            query_audience_split(conn, site_id, cur_from, to_ts, filter, &report.overview)?;
+        readership::populate(conn, &mut report, filter, limit)?;
         return Ok(report);
     }
 
@@ -1470,7 +1474,7 @@ pub fn query_site_report_filtered(
         (
             cur,
             Some(prev),
-            query_ai_crawlers(conn, site_id, cur_from, to_ts, limit)?,
+            vec![],
             query_top_events(conn, site_id, cur_from, to_ts, limit)?,
             query_campaigns(conn, site_id, cur_from, to_ts, limit)?,
         )
@@ -1862,12 +1866,13 @@ pub fn query_site_report_filtered(
         campaigns,
         goals: vec![],
         audience: AudienceSplit::default(),
+        readership: Readership::default(),
         changes: vec![],
         annotations: vec![],
         funnels: vec![],
         agents: query_agents_for_site(conn, site_id)?,
     };
-    report.audience = query_audience_split(conn, site_id, q_from, to_ts, filter, &report.overview)?;
+    readership::populate(conn, &mut report, filter, limit)?;
     Ok(report)
 }
 
@@ -2056,122 +2061,6 @@ pub fn query_funnels(
     Ok(out)
 }
 
-/// Compute mutually-exclusive audience totals directly from SQL (independent of table `limit`,
-/// and never double-counting bot 404s that are already included in `overview.bot_hits`).
-fn query_audience_split(
-    conn: &Connection,
-    site_id: &str,
-    from_ts: i64,
-    to_ts: i64,
-    filter: &ReportFilter,
-    overview: &OverviewStats,
-) -> rusqlite::Result<AudienceSplit> {
-    let mut assistants = 0i64;
-    let mut crawlers = 0i64;
-
-    if !filter.has_drilldown() {
-        let from_hour = from_ts - from_ts.rem_euclid(3600);
-        let to_hour = to_ts - to_ts.rem_euclid(3600);
-        let mut stmt = conn.prepare(
-            "SELECT bot_name, COALESCE(SUM(signed_hits + address_verified_hits + declared_hits), 0)
-             FROM stats_ai_crawlers_hourly
-             WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3
-             GROUP BY bot_name",
-        )?;
-        for row in stmt.query_map(params![site_id, from_hour, to_hour], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })? {
-            let (bot_name, hits) = row?;
-            if is_user_assistant_bot(&bot_name) {
-                assistants += hits;
-            } else {
-                crawlers += hits;
-            }
-        }
-    } else {
-        let sql = format!(
-            "SELECT COALESCE(bot_name, 'Unknown AI'), COUNT(*)
-             FROM raw_events
-             WHERE site_id = :site_id AND ts >= :from_ts AND ts <= :to_ts
-               AND traffic_kind = 'ai_crawler'
-               AND (basis IS NULL OR basis != 'impersonated')
-               {RAW_FILTER_SQL}
-             GROUP BY COALESCE(bot_name, 'Unknown AI')"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::named_params! {
-                ":site_id": site_id,
-                ":from_ts": from_ts,
-                ":to_ts": to_ts,
-                ":page": filter.page.as_deref(),
-                ":referrer": filter.referrer.as_deref(),
-                ":country": filter.country.as_deref(),
-                ":city": filter.city.as_deref(),
-                ":browser": filter.browser.as_deref(),
-                ":os": filter.os.as_deref(),
-                ":device": filter.device.as_deref(),
-                ":utm_source": filter.utm_source.as_deref(),
-                ":utm_campaign": filter.utm_campaign.as_deref(),
-                ":verified_only": 0i64,
-            },
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        )?;
-        for row in rows {
-            let (bot_name, hits) = row?;
-            if is_user_assistant_bot(&bot_name) {
-                assistants += hits;
-            } else {
-                crawlers += hits;
-            }
-        }
-    }
-
-    // Count only non-bot server 404 probes (bot 404s are already counted in `overview.bot_hits`).
-    let non_bot_404_probes: i64 = if !filter.has_drilldown() {
-        conn.query_row(
-            "SELECT COUNT(*) FROM raw_events
-             WHERE site_id = ?1 AND ts >= ?2 AND ts <= ?3
-               AND status = 404 AND traffic_kind = 'human' AND source = 'server'",
-            params![site_id, from_ts, to_ts],
-            |r| r.get(0),
-        )?
-    } else {
-        let sql = format!(
-            "SELECT COUNT(*) FROM raw_events
-             WHERE site_id = :site_id AND ts >= :from_ts AND ts <= :to_ts
-               AND status = 404 AND traffic_kind = 'human' AND source = 'server'
-               {RAW_FILTER_SQL}"
-        );
-        conn.query_row(
-            &sql,
-            rusqlite::named_params! {
-                ":site_id": site_id,
-                ":from_ts": from_ts,
-                ":to_ts": to_ts,
-                ":page": filter.page.as_deref(),
-                ":referrer": filter.referrer.as_deref(),
-                ":country": filter.country.as_deref(),
-                ":city": filter.city.as_deref(),
-                ":browser": filter.browser.as_deref(),
-                ":os": filter.os.as_deref(),
-                ":device": filter.device.as_deref(),
-                ":utm_source": filter.utm_source.as_deref(),
-                ":utm_campaign": filter.utm_campaign.as_deref(),
-                ":verified_only": 0i64,
-            },
-            |r| r.get(0),
-        )?
-    };
-
-    Ok(AudienceSplit {
-        people: overview.pageviews,
-        assistants,
-        crawlers,
-        junk: overview.bot_hits + non_bot_404_probes,
-    })
-}
-
 fn compute_change_findings(
     conn: &Connection,
     site_id: &str,
@@ -2276,7 +2165,7 @@ fn compute_change_findings(
         .iter()
         .filter(|b| is_user_assistant_bot(&b.bot_name))
         .collect();
-    let assistant_total: i64 = assistant_bots.iter().map(|b| b.hits).sum();
+    let assistant_total = report.audience.assistants;
     if assistant_total >= 3 {
         let names = assistant_bots
             .iter()
@@ -2415,6 +2304,8 @@ pub struct AgentHealthRow {
 /// Per-site summary card data for the cross-property overview dashboard.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteCardData {
+    #[serde(default)]
+    pub has_server: bool,
     pub site_id: String,
     pub overview: OverviewStats,
     pub previous: OverviewStats,
@@ -2657,6 +2548,7 @@ pub fn query_fleet_overview(
             query_site_errors_24h_for_site(conn, site_id, to_ts - 86_400)?;
 
         cards.push(SiteCardData {
+            has_server: readership::has_server_data(conn, &overview)?,
             site_id: site_id.clone(),
             overview,
             previous,
@@ -2817,25 +2709,41 @@ pub fn query_visitors_timeseries(
     to_ts: i64,
     verified_only: bool,
 ) -> rusqlite::Result<Vec<SliceTimePoint>> {
-    let source_clause = if verified_only {
-        " AND source IN ('hybrid', 'js')"
-    } else {
-        ""
-    };
+    query_filtered_visitors_timeseries(
+        conn,
+        site_id,
+        from_ts,
+        to_ts,
+        &ReportFilter {
+            verified_only,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn query_filtered_visitors_timeseries(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    filter: &ReportFilter,
+) -> rusqlite::Result<Vec<SliceTimePoint>> {
     let sql = format!(
         "SELECT (ts / 3600) * 3600 AS hour_ts, COUNT(DISTINCT visitor_hash)
          FROM raw_events
-         WHERE site_id = ?1
-           AND ts >= ?2 AND ts <= ?3
-           AND traffic_kind = 'human'
-           AND event_name IS NULL
-           AND status < 500
-           {source_clause}
-         GROUP BY hour_ts
-         ORDER BY hour_ts ASC"
+         WHERE site_id = :site_id AND ts BETWEEN :from_ts AND :to_ts
+           AND traffic_kind = 'human' AND event_name IS NULL
+           {RAW_HUMAN_STATUS_SQL} {RAW_FILTER_SQL}
+         GROUP BY hour_ts ORDER BY hour_ts ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![site_id, from_ts, to_ts], |r| {
+    let rows = stmt.query_map(rusqlite::named_params! {
+        ":site_id": site_id, ":from_ts": from_ts, ":to_ts": to_ts,
+        ":page": filter.page, ":referrer": filter.referrer, ":country": filter.country,
+        ":city": filter.city, ":browser": filter.browser, ":os": filter.os,
+        ":device": filter.device, ":utm_source": filter.utm_source, ":utm_campaign": filter.utm_campaign,
+        ":verified_only": filter.verified_only,
+    }, |r| {
         Ok(SliceTimePoint {
             hour_ts: r.get(0)?,
             value: r.get(1)?,
@@ -2862,7 +2770,7 @@ pub fn query_ai_referrals_slice(
            AND ts >= ?2 AND ts <= ?3
            AND traffic_kind = 'human'
            AND event_name IS NULL
-           AND status < 500
+           {RAW_HUMAN_STATUS_SQL}
            AND ai_referral IS NOT NULL AND ai_referral != ''
            {source_clause}"
     );
@@ -2943,7 +2851,7 @@ pub fn query_ai_crawlers_slice(
          FROM raw_events
          WHERE site_id = ?1
            AND ts >= ?2 AND ts <= ?3
-           AND traffic_kind = 'ai_crawler'
+           AND traffic_kind = 'ai_crawler' AND COALESCE(basis,'') != 'impersonated'
          GROUP BY path
          ORDER BY c DESC
          LIMIT ?4",

@@ -34,7 +34,7 @@ struct SiteCardView {
     unique_visitors: i64,
     ai_referrals: i64,
     ai_crawlers: i64,
-    ai_total: i64,
+    has_server: bool,
     server_requests: i64,
     unverified_requests: i64,
     automated_requests: i64,
@@ -161,6 +161,7 @@ struct DashboardTemplate {
     has_auth: bool,
     is_zero_data: bool,
     tracking_snippet: String,
+    role_series: String,
     report: SiteReport,
     recent_events: Vec<RecentEvent>,
     max_pageviews: i64,
@@ -168,6 +169,17 @@ struct DashboardTemplate {
 }
 
 impl DashboardTemplate {
+    fn referral_share(&self) -> String {
+        let views = self.report.overview.pageviews;
+        if views == 0 {
+            return "—".into();
+        }
+        format!(
+            "{:.1}%",
+            100.0 * self.report.overview.ai_referral_views as f64 / views as f64
+        )
+    }
+
     fn enc(value: &str) -> String {
         url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
     }
@@ -302,12 +314,12 @@ fn render_login_html(state: &AppState, error_msg: Option<&str>) -> String {
         (true, false) => (
             "Password",
             "Enter your password",
-            "Enter your password to view site traffic, AI crawlers, and connected agents.",
+            "Enter your password to view site traffic, AI requests, and connected agents.",
         ),
         _ => (
             "Admin token",
             "drcho_adm_...",
-            "Enter your admin token to view site traffic, AI crawlers, and connected agents.",
+            "Enter your admin token to view site traffic, AI requests, and connected agents.",
         ),
     };
     let error_html = match error_msg {
@@ -1028,7 +1040,6 @@ async fn render_overview(
             ("ok".to_string(), None)
         };
 
-        let ai_total = c.overview.ai_referral_views + c.overview.ai_crawler_hits;
         let timeseries_json = serde_json::to_string(&c.timeseries).unwrap_or_else(|_| "[]".into());
 
         cards.push(SiteCardView {
@@ -1041,7 +1052,7 @@ async fn render_overview(
             unique_visitors: c.overview.unique_visitors,
             ai_referrals: c.overview.ai_referral_views,
             ai_crawlers: c.overview.ai_crawler_hits,
-            ai_total,
+            has_server: c.has_server,
             server_requests,
             unverified_requests: c.overview.server_only_views,
             automated_requests: c.overview.bot_hits,
@@ -1062,7 +1073,7 @@ async fn render_overview(
         b.pageviews
             .cmp(&a.pageviews)
             .then_with(|| b.server_requests.cmp(&a.server_requests))
-            .then_with(|| b.ai_total.cmp(&a.ai_total))
+            .then_with(|| b.ai_crawlers.cmp(&a.ai_crawlers))
             .then_with(|| a.site_id.cmp(&b.site_id))
     });
 
@@ -1359,13 +1370,6 @@ pub async fn handle_dashboard(
     let to_ts = Utc::now().timestamp();
     let from_ts = to_ts - hours * 3600;
 
-    let probe_has_djs = state
-        .script_probes
-        .read()
-        .ok()
-        .and_then(|g| g.get(&site_id).map(|p| p.installed && p.matched_site))
-        .unwrap_or(false);
-
     let site_goals = state
         .catalog
         .site_by_id(&site_id)
@@ -1390,7 +1394,7 @@ pub async fn handle_dashboard(
     let fetched = tokio::task::spawn_blocking(move || {
         let conn = store.read_conn()?;
         let has_js = site_has_browser_data(&conn, &q_site, from_ts, to_ts)?;
-        let is_log_only = !has_js && !probe_has_djs;
+        let is_log_only = !has_js;
         let mut effective_filter = q_filter;
         effective_filter.verified_only = !is_log_only;
         let report = query_site_report_auto_with_funnels(
@@ -1463,11 +1467,13 @@ pub async fn handle_dashboard(
         && report.overview.pageviews == 0
         && server_requests == 0
         && report.overview.ai_crawler_hits == 0
-        && report.overview.ai_referral_views == 0;
+        && report.overview.ai_referral_views == 0
+        && !report.readership.has_server;
     let tracking_snippet =
         format!("<script defer src=\"/_d.js\" data-site=\"{site_id}\"></script>");
 
     let tmpl = DashboardTemplate {
+        role_series: serde_json::to_string(&report.readership.hourly).unwrap_or_default(),
         site_id,
         sites,
         hours,
@@ -1936,12 +1942,7 @@ pub async fn handle_slice(
 
     let to_ts = Utc::now().timestamp();
     let from_ts = to_ts - hours * 3600;
-    let probe_has_djs = state
-        .script_probes
-        .read()
-        .ok()
-        .and_then(|g| g.get(&site_id).map(|p| p.installed && p.matched_site))
-        .unwrap_or(false);
+
     let site_goals = state
         .catalog
         .site_by_id(&site_id)
@@ -1954,7 +1955,7 @@ pub async fn handle_slice(
     let fetched = tokio::task::spawn_blocking(move || {
         let conn = store.read_conn()?;
         let has_js = site_has_browser_data(&conn, &q_site, from_ts, to_ts)?;
-        let is_log_only = !has_js && !probe_has_djs;
+        let is_log_only = !has_js;
         let filter = ReportFilter {
             verified_only: !is_log_only,
             ..Default::default()
@@ -2597,8 +2598,8 @@ pub async fn handle_slice(
             )
         }
         "ai-crawlers" => {
-            let verified_hits: i64 = report.ai_crawlers.iter().map(|c| c.verified_hits).sum();
-            let spoofed_hits: i64 = report.ai_crawlers.iter().map(|c| c.spoofed_hits).sum();
+            let verified_hits = report.readership.signed + report.readership.address_verified;
+            let spoofed_hits = report.readership.impersonated;
             let total_hits = report.overview.ai_crawler_hits;
             let verified_pct = if total_hits > 0 {
                 ((verified_hits as f64 / total_hits as f64) * 100.0).round() as i64
@@ -2607,36 +2608,36 @@ pub async fn handle_slice(
             };
             let kpis = vec![
                 SliceKpi {
-                    label: "AI crawler hits".into(),
+                    label: "AI requests".into(),
                     value: total_hits.to_string(),
                     val_class: "ai".into(),
-                    sub: "LLM bots & fetchers".into(),
+                    sub: "Assistants + crawlers".into(),
                     delta: prev.and_then(|p| {
                         format_delta(report.overview.ai_crawler_hits, p.ai_crawler_hits)
                     }),
                     tooltip: String::new(),
                 },
                 SliceKpi {
-                    label: "Verified official IPs".into(),
+                    label: "Verified identity".into(),
                     value: verified_hits.to_string(),
                     val_class: String::new(),
-                    sub: format!("{verified_pct}% matched published CIDRs"),
+                    sub: format!("{verified_pct}% signed or IP verified"),
                     delta: None,
                     tooltip: String::new(),
                 },
                 SliceKpi {
-                    label: "Spoofed UA hits".into(),
+                    label: "Impersonated".into(),
                     value: spoofed_hits.to_string(),
                     val_class: String::new(),
-                    sub: "Failed official IP check".into(),
+                    sub: "Excluded from AI requests".into(),
                     delta: None,
                     tooltip: String::new(),
                 },
                 SliceKpi {
-                    label: "Active crawlers".into(),
-                    value: report.ai_crawlers.len().to_string(),
+                    label: "Active AI agents".into(),
+                    value: report.readership.active_agents.to_string(),
                     val_class: String::new(),
-                    sub: "Distinct AI crawler agents".into(),
+                    sub: "Assistants and crawlers".into(),
                     delta: None,
                     tooltip: String::new(),
                 },
@@ -2655,15 +2656,7 @@ pub async fn handle_slice(
                 .ai_crawlers
                 .iter()
                 .map(|c| {
-                    let badge = if c.verified_hits > 0 && c.spoofed_hits == 0 {
-                        "verified".to_string()
-                    } else if c.spoofed_hits > 0 && c.verified_hits == 0 {
-                        "spoofed".to_string()
-                    } else if c.verified_hits > 0 || c.spoofed_hits > 0 {
-                        format!("{}/{}", c.verified_hits, c.hits)
-                    } else {
-                        "unlisted".to_string()
-                    };
+                    let badge = c.evidence_label().to_string();
                     SliceRow {
                         label: c.bot_name.clone(),
                         extra: badge,
@@ -2679,38 +2672,42 @@ pub async fn handle_slice(
                     label: p.label.clone(),
                     extra: String::new(),
                     value: p.count.to_string(),
-                    href: None,
+                    href: Some(format!(
+                        "/?site={}&hours={hours}&page={}",
+                        url_encode_param(&site_id),
+                        url_encode_param(&p.label)
+                    )),
                 })
                 .collect();
             let tables = vec![
                 SliceTable {
-                    title: "AI crawlers".into(),
-                    col_label: "Crawler".into(),
-                    col_extra: "IP verify".into(),
+                    title: "AI requests".into(),
+                    col_label: "Agent".into(),
+                    col_extra: "Evidence".into(),
                     col_val: "Hits".into(),
                     mono: true,
                     empty_msg: "No AI crawler activity in this window.".into(),
                     rows: crawlers,
                 },
                 SliceTable {
-                    title: "Most-crawled paths".into(),
+                    title: "Pages fetched by AI".into(),
                     col_label: "Path".into(),
                     col_extra: String::new(),
                     col_val: "Hits".into(),
                     mono: true,
-                    empty_msg: "No crawled paths in this window.".into(),
+                    empty_msg: "No AI requests in this window.".into(),
                     rows: paths,
                 },
             ];
             (
-                "AI crawlers",
+                "AI requests",
                 kpis,
                 if hours <= 168 {
-                    "Hourly AI crawler hits"
+                    "Hourly AI requests"
                 } else {
-                    "AI crawler hits over time"
+                    "AI requests over time"
                 },
-                "AI crawlers",
+                "AI requests",
                 "visits",
                 "ai",
                 "ai",

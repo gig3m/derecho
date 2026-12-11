@@ -83,16 +83,16 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">AI referrals {% if let Some(d) = ai_ref_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
-          <div class="kpi-val ai">{{ self.num(total_ai_ref) }}</div>
-          <div class="kpi-sub">From AI search</div>
+          <div class="kpi-val human">{{ self.num(total_ai_ref) }}</div>
+          <div class="kpi-sub">Included in pageviews</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">AI crawlers {% if let Some(d) = ai_crawl_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-label">AI requests {% if let Some(d) = ai_crawl_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
           <div class="kpi-val ai">{{ self.num(total_ai_crawl) }}</div>
-          <div class="kpi-sub">LLM bots &amp; fetchers</div>
+          <div class="kpi-sub">Assistants + crawlers</div>
         </div>
         <div class="kpi" title="{{ self.num(total_unverified) }} unverified browser-like requests, {{ self.num(total_automated) }} automated requests">
-          <div class="kpi-label">Requests {% if let Some(d) = req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
+          <div class="kpi-label">Other requests {% if let Some(d) = req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}</div>
           <div class="kpi-val">{{ self.num(total_requests) }}</div>
           <div class="kpi-sub">{{ self.num(total_unverified) }} unverified · {{ self.num(total_automated) }} automated</div>
         </div>
@@ -108,7 +108,7 @@
         <div class="legend">
           <span class="legend-item"><span class="swatch human"></span>Verified views</span>
           <span class="legend-item"><span class="swatch req"></span>Requests</span>
-          <span class="legend-item"><span class="swatch ai"></span>AI crawlers</span>
+          <span class="legend-item"><span class="swatch ai"></span>AI requests</span>
         </div>
       </div>
       {% if cards.is_empty() %}
@@ -157,13 +157,13 @@
                 {% endif %}
                 <div class="sc-label">Visitors</div>
               </div>
-              <div class="sc-metric" title="{{ self.num(card.ai_referrals) }} AI referrals, {{ self.num(card.ai_crawlers) }} AI crawler hits">
-                <div class="sc-val ai">{{ self.num(card.ai_total) }}</div>
-                <div class="sc-label">AI</div>
+              <div class="sc-metric" title="{{ self.num(card.ai_referrals) }} AI referrals, {{ self.num(card.ai_crawlers) }} AI requests">
+                <div class="sc-val ai">{% if card.has_server %}{{ self.num(card.ai_crawlers) }}{% else %}—{% endif %}</div>
+                <div class="sc-label">AI requests</div>
               </div>
               <div class="sc-metric" title="{{ self.num(card.unverified_requests) }} unverified, {{ self.num(card.automated_requests) }} automated">
-                <div class="sc-val muted">{{ self.num(card.server_requests) }}</div>
-                <div class="sc-label">Requests {% if !card.has_browser_data %}{% if let Some(d) = card.req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}{% endif %}</div>
+                <div class="sc-val muted">{% if card.has_server %}{{ self.num(card.server_requests) }}{% else %}—{% endif %}</div>
+                <div class="sc-label">Other requests {% if !card.has_browser_data %}{% if let Some(d) = card.req_delta %}<span class="delta {% if d.starts_with('+') %}delta-up{% else if d.starts_with('-') %}delta-down{% endif %}">{{ d }}</span>{% endif %}{% endif %}</div>
               </div>
             </div>
 
