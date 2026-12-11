@@ -33,7 +33,7 @@ pub struct Config {
     pub mode: Mode,
     #[serde(default)]
     pub server: ServerConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sites: Vec<SiteConfig>,
     #[serde(default)]
     pub agent: AgentConfig,
@@ -107,7 +107,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub expected_agents: Vec<String>,
     /// Optional outbound HTTP webhooks (`goal_hit`, `agent_offline`, `agent_recovered`, `5xx_spike`, or `*`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub webhooks: Vec<WebhookConfig>,
     /// Optional additional trusted reverse-proxy IPs/CIDRs (loopback is always trusted).
     #[serde(default)]
@@ -122,7 +122,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub catalog_url: Option<String>,
     /// Site-owner custom agent catalog entries layered on top of the active feed/floor catalog.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_agents: Vec<AgentEntry>,
 }
 
@@ -318,9 +318,9 @@ pub struct SiteConfig {
     pub domains: Vec<String>,
     #[serde(default = "default_ignore_paths")]
     pub ignore_paths: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub goals: Vec<GoalConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub funnels: Vec<SiteFunnelConfig>,
 }
 
@@ -362,7 +362,7 @@ pub struct AgentConfig {
     pub flush_interval_ms: u64,
     #[serde(default = "default_flush_batch_size")]
     pub batch_size: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<LogSourceConfig>,
     #[serde(default)]
     pub geoip_db_path: Option<PathBuf>,
@@ -772,5 +772,73 @@ path = "/var/log/nginx/derecho.log"
 format = "nginx_combined"
 "#;
         assert!(toml::from_str::<Config>(toml_typo).is_err());
+    }
+
+    #[test]
+    fn serialized_default_configs_allow_appending_all_struct_tables() {
+        for mode in [Mode::Standalone, Mode::Server, Mode::Agent] {
+            let mut cfg = Config {
+                mode,
+                ..Config::default()
+            };
+            if matches!(mode, Mode::Agent) {
+                cfg.sites.clear();
+            }
+            let base = toml::to_string_pretty(&cfg).unwrap();
+            let mut combined = base;
+            if matches!(mode, Mode::Agent) {
+                combined.push_str(
+                    r#"
+[[sites]]
+id = "mysite"
+domains = ["example.com"]
+"#,
+                );
+            }
+            combined.push_str(
+                r#"
+[[sites.goals]]
+name = "Signup"
+event = "signup"
+
+[[sites.funnels]]
+name = "Flow"
+  [[sites.funnels.steps]]
+  label = "Home"
+  path = "/"
+  [[sites.funnels.steps]]
+  label = "Done"
+  event = "signup"
+
+[[server.webhooks]]
+url = "https://example.com/hook"
+events = ["goal_hit"]
+
+[[server.custom_agents]]
+id = "my-bot"
+name = "MyBot"
+role = "crawler"
+ua_tokens = ["mybot/"]
+
+[[agent.sources]]
+format = "nginx_combined"
+path = "/var/log/nginx/access.log"
+default_site_id = "default"
+"#,
+            );
+            let parsed: Config = toml::from_str(&combined).unwrap_or_else(|e| {
+                panic!("failed to parse appended TOML for {mode:?}: {e}\n{combined}")
+            });
+            assert_eq!(parsed.agent.sources.len(), 1);
+            assert_eq!(parsed.server.webhooks.len(), 1);
+            assert_eq!(parsed.server.custom_agents.len(), 1);
+        }
+    }
+
+    #[test]
+    fn config_example_toml_parses_cleanly() {
+        let raw = include_str!("../../../config.example.toml");
+        let cfg: Config = toml::from_str(raw).expect("config.example.toml should parse");
+        assert!(cfg.validate().is_ok());
     }
 }

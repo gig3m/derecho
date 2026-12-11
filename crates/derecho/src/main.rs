@@ -61,6 +61,9 @@ enum Commands {
     Doctor {
         #[arg(long)]
         json: bool,
+        /// Validate and parse only the TOML config file (no DB, log, GeoIP, or network checks)
+        #[arg(long)]
+        config_only: bool,
     },
     /// Show agent spool or hub fleet status
     Status {
@@ -80,7 +83,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Print ready-to-drop config snippets (nginx, nginx-proxy, caddy, caddy-proxy, logrotate, systemd-server, systemd-agent, script, cloudflare-worker, cloudflare-pages, vercel-middleware, netlify-edge)
+    /// Print ready-to-drop config snippets (nginx, nginx-proxy, caddy, caddy-proxy, logrotate, systemd, systemd-standalone, systemd-server, systemd-agent, script, cloudflare-worker, cloudflare-pages, vercel-middleware, netlify-edge)
     Snippet { target: String },
     /// Take a consistent online SQLite backup snapshot of the live WAL database
     Backup {
@@ -189,8 +192,8 @@ async fn main() -> anyhow::Result<()> {
             run_agent(cfg, rx).await?;
             sig_handle.abort();
         }
-        Commands::Doctor { json } => {
-            let ok = run_doctor(&cli.config, json).await?;
+        Commands::Doctor { json, config_only } => {
+            let ok = run_doctor(&cli.config, json, config_only).await?;
             if !ok {
                 std::process::exit(1);
             }
@@ -209,7 +212,7 @@ async fn main() -> anyhow::Result<()> {
             let cfg = load_or_default(&cli.config)?;
             run_query(&cfg, &site, hours, limit, remote.as_deref(), json).await?;
         }
-        Commands::Snippet { target } => print_snippet(&target)?,
+        Commands::Snippet { target } => print_snippet(&target, &cli.config)?,
         Commands::Backup { output, force } => {
             let cfg = load_or_default(&cli.config)?;
             SqliteStore::backup_online(&cfg.server.db_path, &output, force)?;

@@ -144,8 +144,8 @@ jobs:
           DISPATCH_TOKEN: ${{ secrets.DERECHO_DEV_DISPATCH_TOKEN }}
         run: |
           if [ -z "$DISPATCH_TOKEN" ]; then
-            echo "::warning::DERECHO_DEV_DISPATCH_TOKEN not set; skipping automatic derecho.dev docs sync"
-            exit 0
+            echo "::error::DERECHO_DEV_DISPATCH_TOKEN not set; cannot dispatch derecho.dev docs sync"
+            exit 1
           fi
           curl -fsSL -X POST \
             -H "Authorization: Bearer ${DISPATCH_TOKEN}" \

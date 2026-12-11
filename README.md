@@ -52,15 +52,7 @@ Or hand this prompt to your coding agent:
 
 ## Documentation
 
-Full guides and references live at **[derecho.dev/docs](https://derecho.dev/docs)**:
-
-- [Choose your setup](https://derecho.dev/docs) — Derecho Cloud, self-hosted, or coding agent
-- [Add the script](https://derecho.dev/docs/script) — first-party `/_d.js`, edge middleware, and static hosts
-- [Connect server logs](https://derecho.dev/docs/server-logs) — Nginx/Caddy log agent and hybrid pairing
-- [Events, goals, funnels and sharing](https://derecho.dev/docs/events) — auto-events, custom events, goals, and funnels
-- [Visitors, sessions and AI traffic](https://derecho.dev/docs/metrics) and [Event signals and badges](https://derecho.dev/docs/signals)
-- [Connect over MCP](https://derecho.dev/docs/mcp) and [MCP tool reference](https://derecho.dev/docs/mcp-tools)
-- [Configuration and webhooks](https://derecho.dev/docs/configuration), [CLI, backups and upgrades](https://derecho.dev/docs/cli), and [Troubleshooting](https://derecho.dev/docs/troubleshooting)
+Full guides, quickstarts (Derecho Cloud, single server, hub and agents, and edge middleware), MCP tool reference, and configuration docs live at **[derecho.dev/docs](https://derecho.dev/docs)**.
 
 ## Derecho Cloud
 

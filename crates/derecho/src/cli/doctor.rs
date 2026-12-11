@@ -19,7 +19,11 @@ pub struct DoctorReport {
     pub checks: Vec<CheckItem>,
 }
 
-pub async fn run_doctor(config_path: &Path, json_output: bool) -> anyhow::Result<bool> {
+pub async fn run_doctor(
+    config_path: &Path,
+    json_output: bool,
+    config_only: bool,
+) -> anyhow::Result<bool> {
     let mut checks = Vec::new();
 
     let cfg = match Config::from_file(config_path) {
@@ -46,6 +50,16 @@ pub async fn run_doctor(config_path: &Path, json_output: bool) -> anyhow::Result
             return Ok(false);
         }
     };
+
+    if config_only {
+        let report = DoctorReport {
+            ok: true,
+            mode: cfg.mode,
+            checks,
+        };
+        print_doctor(&report, json_output);
+        return Ok(true);
+    }
 
     // Check database access in standalone / server modes.
     if matches!(cfg.mode, Mode::Standalone | Mode::Server) {
