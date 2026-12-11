@@ -1576,4 +1576,155 @@ mod tests {
         store.set_retention(90, Some(730));
         assert_eq!(store.retention_days(), (90, Some(730)));
     }
+
+    #[test]
+    fn verified_report_aligns_sessions_goals_and_funnels_with_overview() {
+        use crate::config::GoalConfig;
+        use query::{FunnelConfig, FunnelStepConfig};
+
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(WriterConfig {
+            db_path: dir.path().join("parity.db"),
+            flush_interval_ms: 50,
+            flush_batch_size: 100,
+            dedup_window_secs: 0,
+            retention_days: 90,
+            rollup_retention_days: None,
+        })
+        .unwrap();
+
+        // Pick a timestamp 30 minutes past an hour boundary so `from_ts = to_ts - 8*3600`
+        // precedes hour-aligned `cur_from = to_hour - 7*3600` by 30 minutes.
+        let to_ts: i64 = 1_796_940_000 + 1800;
+        let from_ts: i64 = to_ts - 8 * 3600;
+        let cur_from: i64 = (to_ts - to_ts.rem_euclid(3600)) - 7 * 3600;
+        let before_cur_from = cur_from - 600; // inside [from_ts, cur_from)
+        let in_window = cur_from + 600;
+
+        let make_ev =
+            |ts: i64, visitor: u8, path: &str, status: u16, source: EventSource| IngestEvent {
+                ts,
+                site_id: "s1".into(),
+                visitor_hash: [visitor; 16],
+                path: path.into(),
+                status,
+                traffic_kind: TrafficKind::Human,
+                source,
+                ..Default::default()
+            };
+
+        assert!(store.writer().try_send_events(vec![
+            // Visitor 1: hit `/` in the unaligned pre-window slice (must be excluded from overview, goals, funnels).
+            make_ev(before_cur_from, 1, "/", 200, EventSource::Hybrid),
+            // Visitor 2: 2 verified views (`/` and `/login`) + 1 unpaired server-only hit (`/extra`) + 1 server 302 on `/login`.
+            make_ev(in_window, 2, "/", 200, EventSource::Hybrid),
+            make_ev(in_window + 20, 2, "/extra", 200, EventSource::Server),
+            make_ev(in_window + 30, 2, "/login", 302, EventSource::Server),
+            make_ev(in_window + 40, 2, "/login", 200, EventSource::Js),
+        ]));
+        store.writer().flush_blocking();
+
+        let goals = vec![GoalConfig {
+            name: "Member Login".into(),
+            path: Some("/login".into()),
+            event: None,
+        }];
+        let funnels = vec![FunnelConfig {
+            name: "Home to Login".into(),
+            steps: vec![
+                FunnelStepConfig {
+                    label: "Home".into(),
+                    kind: "page".into(),
+                    target: "/".into(),
+                },
+                FunnelStepConfig {
+                    label: "Login".into(),
+                    kind: "page".into(),
+                    target: "/login".into(),
+                },
+            ],
+        }];
+
+        let conn = store.read_conn().unwrap();
+        let report = query::query_site_report_auto_with_funnels(
+            &conn,
+            "s1",
+            from_ts,
+            to_ts,
+            10,
+            &query::ReportFilter::default(),
+            &goals,
+            &funnels,
+        )
+        .unwrap();
+
+        assert_eq!(report.overview.pageviews, 2);
+        assert_eq!(report.overview.unique_visitors, 1);
+        assert_eq!(report.sessions.visits, 1);
+        assert!(
+            (report.sessions.pages_per_visit - 2.0).abs() < 1e-6,
+            "verified session pages_per_visit should match overview.pageviews (2.0), got {}",
+            report.sessions.pages_per_visit
+        );
+        assert_eq!(report.goals.len(), 1);
+        assert_eq!(
+            report.goals[0].conversions, 1,
+            "302 server redirect must not count as a page goal conversion"
+        );
+        assert_eq!(report.funnels.len(), 1);
+        assert_eq!(
+            report.funnels[0].steps[0].visitors, 1,
+            "funnel step 1 must use aligned cur_from and not exceed overview.unique_visitors"
+        );
+        assert_eq!(report.funnels[0].steps[1].visitors, 1);
+
+        // Visitor 3 on `s1`: server-only pageview + JS custom event (no verified pageview) must not count as a verified session.
+        let mut custom_ev = make_ev(in_window + 50, 3, "/", 200, EventSource::Js);
+        custom_ev.event_name = Some("clicked_cta".into());
+        assert!(store.writer().try_send_events(vec![
+            make_ev(in_window + 45, 3, "/", 200, EventSource::Server),
+            custom_ev,
+        ]));
+        // Logs-only site `s2`: exercises `RAW_HUMAN_STATUS_SQL` in `query_goals` under `verified_only = false`
+        // (server 302 redirect excluded, server 304 not-modified included).
+        let mut s2_302 = make_ev(in_window + 10, 4, "/login", 302, EventSource::Server);
+        s2_302.site_id = "s2".into();
+        let mut s2_304 = make_ev(in_window + 20, 4, "/login", 304, EventSource::Server);
+        s2_304.site_id = "s2".into();
+        assert!(store.writer().try_send_events(vec![s2_302, s2_304]));
+        store.writer().flush_blocking();
+
+        let conn = store.read_conn().unwrap();
+        let s1_after = query::query_site_report_auto_with_funnels(
+            &conn,
+            "s1",
+            from_ts,
+            to_ts,
+            10,
+            &query::ReportFilter::default(),
+            &goals,
+            &funnels,
+        )
+        .unwrap();
+        assert_eq!(
+            s1_after.sessions.visits, 1,
+            "server-only pageview + JS custom event must not create a verified visit"
+        );
+
+        let s2_report = query::query_site_report_auto_with_funnels(
+            &conn,
+            "s2",
+            from_ts,
+            to_ts,
+            10,
+            &query::ReportFilter::default(),
+            &goals,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            s2_report.goals[0].conversions, 1,
+            "logs-only page goal must exclude 302 redirect and count 304"
+        );
+    }
 }

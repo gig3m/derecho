@@ -1160,6 +1160,25 @@ const RAW_FILTER_SQL: &str = "
            AND (:utm_campaign IS NULL OR utm_campaign = :utm_campaign)
            AND (:verified_only = 0 OR source IN ('hybrid', 'js'))";
 
+const SESSION_FILTER_BASE_SQL: &str = "
+           AND (:page IS NULL OR EXISTS (
+               SELECT 1 FROM raw_events r
+               WHERE r.site_id = sessions.site_id
+                 AND r.visitor_hash = sessions.visitor_hash
+                 AND r.traffic_kind = 'human' AND r.event_name IS NULL AND r.status < 500
+                 AND NOT (r.status >= 300 AND r.status != 304 AND r.source IN ('server', 'pixel'))
+                 AND r.ts >= sessions.started_ts AND r.ts <= sessions.last_ts
+                 AND r.path = :page
+           ))
+           AND (:referrer IS NULL OR (:referrer = '(direct)' AND referrer_host IS NULL) OR referrer_host = :referrer)
+           AND (:country IS NULL OR country = :country)
+           AND (:city IS NULL OR city = :city)
+           AND (:browser IS NULL OR browser = :browser)
+           AND (:os IS NULL OR os = :os)
+           AND (:device IS NULL OR device = :device)
+           AND (:utm_source IS NULL OR utm_source = :utm_source)
+           AND (:utm_campaign IS NULL OR utm_campaign = :utm_campaign)";
+
 const SESSION_FILTER_SQL: &str = "
            AND (:page IS NULL OR EXISTS (
                SELECT 1 FROM raw_events r
@@ -1182,7 +1201,7 @@ const SESSION_FILTER_SQL: &str = "
                SELECT 1 FROM raw_events rv
                WHERE rv.site_id = sessions.site_id
                  AND rv.visitor_hash = sessions.visitor_hash
-                 AND rv.traffic_kind = 'human' AND rv.status < 500
+                 AND rv.traffic_kind = 'human' AND rv.event_name IS NULL AND rv.status < 500
                  AND rv.source IN ('hybrid', 'js')
                  AND rv.ts >= sessions.started_ts AND rv.ts <= sessions.last_ts
            ))";
@@ -1251,12 +1270,32 @@ pub fn query_session_stats(
     let summary_sql = format!(
         "SELECT
             COUNT(*),
-            COALESCE(SUM(CASE WHEN pageviews = 1 THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(pageviews), 0),
+            COALESCE(SUM(CASE WHEN eff_pv = 1 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(eff_pv), 0),
             COALESCE(AVG(last_ts - started_ts), 0.0)
-         FROM sessions
-         WHERE site_id = :site_id AND started_ts >= :from_ts AND started_ts <= :to_ts
-           {SESSION_FILTER_SQL}"
+         FROM (
+             SELECT
+                 sessions.started_ts,
+                 sessions.last_ts,
+                 CASE
+                     WHEN :verified_only = 0 THEN sessions.pageviews
+                     ELSE (
+                         SELECT COUNT(*)
+                         FROM raw_events rv
+                         WHERE rv.site_id = sessions.site_id
+                           AND rv.visitor_hash = sessions.visitor_hash
+                           AND rv.traffic_kind = 'human'
+                           AND rv.event_name IS NULL
+                           AND rv.status < 500
+                           AND rv.source IN ('hybrid', 'js')
+                           AND rv.ts >= sessions.started_ts AND rv.ts <= sessions.last_ts
+                     )
+                 END AS eff_pv
+             FROM sessions
+             WHERE site_id = :site_id AND started_ts >= :from_ts AND started_ts <= :to_ts
+               {SESSION_FILTER_BASE_SQL}
+         )
+         WHERE :verified_only = 0 OR eff_pv > 0"
     );
     let (visits, bounces, total_pv, avg_dur): (i64, i64, i64, f64) = conn.query_row(
         &summary_sql,
@@ -2331,12 +2370,13 @@ pub fn query_site_report_auto_with_funnels(
     let mut effective = filter.clone();
     effective.verified_only = site_has_browser_data(conn, site_id, from_ts, to_ts)?;
     let mut report = query_site_report_filtered(conn, site_id, from_ts, to_ts, limit, &effective)?;
+    let report_from = report.overview.from_ts;
     if !goals.is_empty() {
         report.goals = query_goals(
             conn,
             site_id,
             goals,
-            from_ts,
+            report_from,
             to_ts,
             &effective,
             report.overview.unique_visitors,
@@ -2345,11 +2385,18 @@ pub fn query_site_report_auto_with_funnels(
     if !filter.has_drilldown() {
         report.changes = compute_change_findings(conn, site_id, from_ts, to_ts, &report)?;
     }
-    report.annotations = query_annotations(conn, site_id, from_ts, to_ts)?;
+    report.annotations = query_annotations(conn, site_id, report_from, to_ts)?;
     let db_funnels = query_site_funnels_config(conn, site_id)?;
     let funnel_configs = merge_funnel_configs(extra_funnels, db_funnels);
     if !funnel_configs.is_empty() {
-        report.funnels = query_funnels(conn, site_id, &funnel_configs, from_ts, to_ts, &effective)?;
+        report.funnels = query_funnels(
+            conn,
+            site_id,
+            &funnel_configs,
+            report_from,
+            to_ts,
+            &effective,
+        )?;
     }
     Ok(report)
 }
@@ -2681,7 +2728,7 @@ pub fn query_goals(
                  WHERE site_id = :site_id
                    AND traffic_kind = 'human'
                    AND event_name IS NULL
-                   AND status < 500
+                   {RAW_HUMAN_STATUS_SQL}
                    AND {match_clause}
                    AND ts >= :from_ts AND ts <= :to_ts
                    {RAW_FILTER_SQL}"
