@@ -500,3 +500,195 @@ async fn sim_hub_outage_spool_recovery() {
     let _ = agent_task.await;
     server2.abort();
 }
+
+#[tokio::test]
+async fn durable_http_retry_after_process_exit() {
+    use derecho_core::storage::intake::{self, Admission, Origin};
+    use derecho_core::wire::{BatchAck, BatchPayload, IngestEvent};
+    use std::process::Command;
+
+    let sites = vec![SiteConfig {
+        id: "app".into(),
+        domains: vec![],
+        ignore_paths: vec![],
+        goals: vec![],
+        funnels: vec![],
+    }];
+    let batch = BatchPayload {
+        agent_id: "test".into(),
+        batch_id: Some(u64::MAX),
+        spool_depth: 0,
+        version: "test".into(),
+        events: vec![IngestEvent {
+            site_id: "app".into(),
+            ts: std::env::var("DR_TEST_TIME")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| Utc::now().timestamp()),
+            ..Default::default()
+        }],
+    };
+    let request = |addr: SocketAddr| {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/ingest/v1/batch"))
+            .bearer_auth("sim-agent-token")
+            .json(&batch)
+    };
+    if let Ok(path) = std::env::var("DR_TEST_HUB") {
+        let (addr, store, _task) = spawn_test_hub(path.into(), "127.0.0.1:0", sites).await;
+        let response = request(addr).send().await.unwrap();
+        assert_eq!(response.json::<BatchAck>().await.unwrap().accepted, 1);
+        let mut log = batch.events[0].clone();
+        log.path = "/log".into();
+        assert_eq!(
+            store
+                .writer()
+                .admit(Origin::log("access", 42, 70), vec![log])
+                .await,
+            Admission::Stored
+        );
+        if std::env::var("DR_TEST_FLUSH").unwrap() == "yes" {
+            store.writer().flush_blocking();
+        }
+        // No graceful shutdown, ACK lost to the caller.
+        std::process::exit(77);
+    }
+    for flush in ["no", "yes"] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "durable_http_retry_after_process_exit"])
+            .env("DR_TEST_HUB", &path)
+            .env("DR_TEST_TIME", batch.events[0].ts.to_string())
+            .env("DR_TEST_FLUSH", flush)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(77));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(intake::checkpoint(&db, "access").unwrap(), Some((42, 70)));
+        let count = |table: &str| {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(count("ingest_inbox"), if flush == "yes" { 0 } else { 2 });
+        let (addr, store, server) = spawn_test_hub(path, "127.0.0.1:0", sites.clone()).await;
+        let response = request(addr).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.json::<BatchAck>().await.unwrap().accepted, 0);
+        store.writer().flush_blocking();
+        assert_eq!(count("raw_events"), 2);
+        assert_eq!(count("ingest_inbox"), 0);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn retry_mixed_versions() {
+    use derecho::agent::shipper::HubShipper;
+    use derecho_core::{
+        config::AgentConfig,
+        wire::{BatchAck, BatchPayload, IngestEvent},
+    };
+    let dir = tempdir().unwrap();
+    let (addr, store, task) = spawn_test_hub(
+        dir.path().join("hub"),
+        "127.0.0.1:0",
+        vec![SiteConfig {
+            id: "app".into(),
+            domains: vec![],
+            ignore_paths: vec![],
+            goals: vec![],
+            funnels: vec![],
+        }],
+    )
+    .await;
+    let cfg = AgentConfig {
+        hub_url: format!("http://{addr}"),
+        token: "sim-agent-token".into(),
+        ..Default::default()
+    };
+    let post = |b: &BatchPayload| {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/ingest/v1/batch"))
+            .bearer_auth(&cfg.token)
+            .json(b)
+            .send()
+    };
+    let ev = IngestEvent {
+        site_id: "app".into(),
+        ts: Utc::now().timestamp(),
+        ..Default::default()
+    };
+    let mut old = BatchPayload {
+        agent_id: cfg.agent_id.clone(),
+        version: "0.4.0".into(),
+        batch_id: Some(3),
+        spool_depth: 0,
+        events: vec![ev.clone(); 3],
+    };
+    for n in [3, 0, 0] {
+        assert_eq!(
+            post(&old)
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<BatchAck>()
+                .await
+                .unwrap()
+                .accepted,
+            n
+        );
+        old.events.pop();
+    }
+    old.events.push(IngestEvent {
+        path: "/reset".into(),
+        ..ev.clone()
+    });
+    assert_eq!(
+        post(&old)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<BatchAck>()
+            .await
+            .unwrap()
+            .accepted,
+        1
+    );
+    let spool = LocalSpool::open(dir.path().join("spool"), 1).unwrap();
+    spool.push_events(&[ev]).unwrap();
+    old.batch_id = spool.claim_batch(10).unwrap().batch_id;
+    old.version = "0.5.0".into();
+    assert_eq!(
+        post(&old)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<BatchAck>()
+            .await
+            .unwrap()
+            .accepted,
+        1
+    );
+    let shipper = HubShipper::new(&cfg).unwrap();
+    assert!(shipper.ship_once(&spool).await.is_err());
+    assert_ne!(old.batch_id, spool.claim_batch(10).unwrap().batch_id);
+    assert_eq!(shipper.ship_once(&spool).await.unwrap(), 1);
+    assert_eq!(spool.depth().unwrap(), 0);
+    store.writer().flush_blocking();
+    assert_eq!(
+        store
+            .read_conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM raw_events", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+    task.abort();
+}

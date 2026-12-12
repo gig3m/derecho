@@ -352,6 +352,41 @@ for (const status of [429, 503, 403, 200]) {
   assert.deepEqual(errors.map(e => [e.stage, e.status, e.attempts]), status === 403 ? [["salt",403,1]] : []);
 }
 
+// Optional metadata and delivery failures cannot change the origin response.
+for (const platform of ["worker", "pages", "vercel", "netlify"]) {
+  const failures = [];
+  const jobs = [];
+  const response = new Response("origin", {status: 201});
+  const next = async () => response;
+  const request = new Request("https://example.com/docs", {
+    headers: { "x-vercel-ip-city": "100%", "x-real-ip": "192.0.2.1", "CF-Connecting-IP": "192.0.2.1" },
+  });
+  const ctx = {request, next, ip: "192.0.2.1", waitUntil: job => jobs.push(job)};
+  const options = {
+    next, hubUrl: "https://test.invalid", token: "test", siteId: platform,
+    maxRetries: 0, retryBaseMs: 0, onDeliveryError: async e => { failures.push(e); throw new Error("telemetry unavailable"); },
+  };
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return new Response(null, {status: 503});
+  };
+  try {
+    const result = await ({
+      worker: () => createCloudflareWorkerHandler(options).fetch(request, {ASSETS: {fetch: next}}, ctx),
+      pages: () => createCloudflarePagesMiddleware(options)(ctx),
+      vercel: () => createVercelMiddleware(options)(request, ctx),
+      netlify: () => createNetlifyEdgeHandler(options)(request, ctx),
+    })[platform]();
+    assert.equal(result, response);
+    await Promise.all(jobs);
+    assert.equal(calls, 1, platform);
+    assert.equal(failures[0].status, 503, platform);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+}
+
 console.log(
   `ALL @derecho/edge PARITY TESTS PASSED (${AI_CRAWLERS.length} AI crawlers, ${KNOWN_BOTS.length} bots, ${AI_REFERRAL_DOMAINS.length} AI referrals, 4 platform adapters, normalization & retry verified).`
 );

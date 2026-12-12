@@ -23,6 +23,9 @@ export function createCloudflareWorkerHandler(options = {}) {
         token: options.token || env?.DERECHO_AGENT_TOKEN,
         siteId: options.siteId || env?.DERECHO_SITE_ID || "default",
         selfHosts: options.selfHosts,
+        maxRetries: options.maxRetries,
+        retryBaseMs: options.retryBaseMs,
+        onDeliveryError: options.onDeliveryError,
         platform: "cf-worker",
       });
 

@@ -182,17 +182,20 @@ pub async fn run_doctor(
         detail: key_detail,
     });
 
-    // Check local spool & hub connectivity in agent mode.
+    if cfg.mode == Mode::Standalone && !cfg.agent.sources.is_empty() {
+        checks.push(standalone_checkpoints(&cfg.server.db_path));
+    }
     if cfg.mode == Mode::Agent {
         match LocalSpool::open(&cfg.agent.spool_path, cfg.agent.spool_max_mb) {
             Ok(spool) => {
                 let depth = spool.depth()?;
                 let quarantined = spool.quarantined()?;
+                let evictions = spool.evictions()?;
                 checks.push(CheckItem {
                     name: "agent_spool".into(),
                     ok: true,
                     detail: format!(
-                        "spool OK at {} ({depth} pending events, {quarantined} quarantined)",
+                        "spool OK at {} ({depth} pending events, {quarantined} quarantined, {evictions} evicted since counting began)",
                         cfg.agent.spool_path.display()
                     ),
                 });
@@ -203,7 +206,6 @@ pub async fn run_doctor(
                 detail: e.to_string(),
             }),
         }
-
         let hub_url = cfg.agent.hub_url.trim_end_matches('/');
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
@@ -274,5 +276,58 @@ fn print_doctor(report: &DoctorReport, json_output: bool) {
     for c in &report.checks {
         let icon = if c.ok { "✓" } else { "✗" };
         println!("  {icon} {:24} {}", c.name, c.detail);
+    }
+}
+
+// Doctor may run as a different user and in a different directory from
+// the service. Never create or migrate standalone checkpoint files here.
+fn standalone_checkpoints(path: &Path) -> CheckItem {
+    let result = if path.is_relative() {
+        Ok(format!(
+            "Skipped relative path {}. Set an absolute server.db_path to check the service checkpoint database.",
+            path.display()
+        ))
+    } else if matches!(path.try_exists(), Ok(false)) {
+        Ok(format!(
+            "Checkpoint database not yet created at {}",
+            path.display()
+        ))
+    } else {
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|db| {
+                db.prepare("SELECT source, inode, offset FROM log_checkpoints LIMIT 1")?
+                    .exists([])
+            })
+            .map(|_| format!("Checkpoint table readable at {}", path.display()))
+    };
+    CheckItem {
+        name: "standalone_checkpoints".into(),
+        ok: result.is_ok(),
+        detail: result.unwrap_or_else(|e| format!("{}: {e}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_check_does_not_initialize_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool");
+        assert!(
+            standalone_checkpoints(Path::new("./spool"))
+                .detail
+                .contains("Skipped")
+        );
+        assert!(standalone_checkpoints(&path).ok);
+        assert!(!path.exists());
+        drop(rusqlite::Connection::open(&path).unwrap());
+        assert!(!standalone_checkpoints(&path).ok);
+        derecho_core::storage::migrations::apply_migrations(
+            &rusqlite::Connection::open(&path).unwrap(),
+        )
+        .unwrap();
+        assert!(standalone_checkpoints(&path).ok);
     }
 }

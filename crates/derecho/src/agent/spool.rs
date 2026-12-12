@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 pub struct Shipment {
+    pub batch_id: Option<u64>,
     pub rows: Vec<(i64, IngestEvent)>,
     pub depth: u64,
     pub version: String,
@@ -38,9 +39,20 @@ impl LocalSpool {
                  depth INTEGER NOT NULL,
                  version TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS shipment_identity (
+                 max_id INTEGER PRIMARY KEY,
+                 nonce INTEGER NOT NULL
+             );
+             CREATE TRIGGER IF NOT EXISTS clear_identity AFTER DELETE ON shipment
+                 BEGIN DELETE FROM shipment_identity WHERE max_id = OLD.max_id; END;
              CREATE TABLE IF NOT EXISTS quarantined (id INTEGER PRIMARY KEY);
              CREATE TRIGGER IF NOT EXISTS cleanup_quarantined AFTER DELETE ON spool
                  BEGIN DELETE FROM quarantined WHERE id = OLD.id; END;
+             CREATE TABLE IF NOT EXISTS spool_losses (
+                 id INTEGER PRIMARY KEY CHECK(id=1),
+                 evictions INTEGER NOT NULL
+             );
+             INSERT OR IGNORE INTO spool_losses VALUES (1,0);
              CREATE TABLE IF NOT EXISTS checkpoints (
                  path TEXT PRIMARY KEY,
                  inode INTEGER NOT NULL,
@@ -54,18 +66,45 @@ impl LocalSpool {
     }
 
     pub fn push_events(&self, events: &[IngestEvent]) -> rusqlite::Result<usize> {
-        if events.is_empty() {
+        self.persist(events, None)
+    }
+
+    /// Advance the cursor only with its corresponding rows, including
+    /// polls containing only skipped records.
+    pub fn push_poll(
+        &self,
+        events: &[IngestEvent],
+        path: &str,
+        inode: u64,
+        offset: u64,
+    ) -> rusqlite::Result<usize> {
+        self.persist(events, Some((path, inode, offset)))
+    }
+
+    fn persist(
+        &self,
+        events: &[IngestEvent],
+        checkpoint: Option<(&str, u64, u64)>,
+    ) -> rusqlite::Result<usize> {
+        if events.is_empty() && checkpoint.is_none() {
             return Ok(0);
         }
         let mut conn = self.conn.lock().expect("spool lock poisoned");
         let tx = conn.transaction()?;
+        if let Some((path, inode, offset)) = checkpoint {
+            Self::write_checkpoint(&tx, path, inode, offset)?;
+        }
+        if events.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
         {
             let mut stmt =
                 tx.prepare_cached("INSERT INTO spool (bytes, payload) VALUES (?1, ?2)")?;
             for ev in events {
-                if let Ok(json) = serde_json::to_string(ev) {
-                    stmt.execute(params![json.len() as i64, json])?;
-                }
+                let json = serde_json::to_string(ev)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                stmt.execute(params![json.len() as i64, json])?;
             }
         }
         // Enforce bounded spool size by dropping oldest rows if over budget.
@@ -75,11 +114,19 @@ impl LocalSpool {
             })?;
         if total_bytes as u64 > self.max_bytes {
             let excess = (total_bytes as u64) - self.max_bytes;
+            // Never change an in-flight retry body after losing the ACK.
+            // When pinned rows fill the spool, evict newer unclaimed rows.
+            let pinned: i64 =
+                tx.query_row("SELECT COALESCE(MAX(max_id),0) FROM shipment", [], |r| {
+                    r.get(0)
+                })?;
             let mut dropped: u64 = 0;
             let mut cutoff_id: i64 = 0;
             {
-                let mut stmt = tx.prepare("SELECT id, bytes FROM spool ORDER BY id ASC")?;
-                let mut rows = stmt.query([])?;
+                let mut stmt = tx.prepare(
+                    "SELECT id, bytes FROM spool WHERE id>?1 OR id IN quarantined ORDER BY id ASC",
+                )?;
+                let mut rows = stmt.query([pinned])?;
                 while let Some(row) = rows.next()? {
                     let id: i64 = row.get(0)?;
                     let b: i64 = row.get(1)?;
@@ -91,7 +138,14 @@ impl LocalSpool {
                 }
             }
             if cutoff_id > 0 {
-                tx.execute("DELETE FROM spool WHERE id <= ?1", [cutoff_id])?;
+                let lost = tx.execute(
+                    "DELETE FROM spool WHERE id <= ?1 AND (id>?2 OR id IN quarantined)",
+                    [cutoff_id, pinned],
+                )?;
+                tx.execute(
+                    "UPDATE spool_losses SET evictions=evictions+?1 WHERE id=1",
+                    [lost],
+                )?;
             }
         }
         tx.commit()?;
@@ -151,11 +205,15 @@ impl LocalSpool {
                     "INSERT INTO shipment VALUES(1,?1,?2,?3)",
                     params![id, depth, version],
                 )?;
+                tx.execute("INSERT INTO shipment_identity VALUES (?1,random())", [id])?;
             }
             (depth, version)
         };
+        // A shipment pinned by a pre-0.5 binary retains its old wire ID.
+        let batch_id = tx.query_row("SELECT COALESCE(nonce, shipment.max_id) FROM shipment LEFT JOIN shipment_identity USING(max_id)", [], |r| r.get::<_,i64>(0)).optional()?.map(|id|id as u64);
         tx.commit()?;
         Ok(Shipment {
+            batch_id,
             rows,
             depth,
             version,
@@ -168,6 +226,11 @@ impl LocalSpool {
         let mut conn = self.conn.lock().expect("spool lock poisoned");
         let tx = conn.transaction()?;
         if let Some(id) = smaller {
+            tx.execute("DELETE FROM shipment_identity WHERE max_id=?1", [max_id])?;
+            tx.execute(
+                "INSERT INTO shipment_identity SELECT ?1,random() FROM shipment WHERE max_id=?2",
+                [id, max_id],
+            )?;
             tx.execute(
                 "UPDATE shipment SET max_id=?1, depth=(SELECT COUNT(*) FROM spool WHERE id>?1 AND id NOT IN quarantined) WHERE max_id=?2",
                 params![id, max_id],
@@ -180,6 +243,17 @@ impl LocalSpool {
             tx.execute("DELETE FROM shipment WHERE max_id=?1", [max_id])?;
         }
         tx.commit()
+    }
+
+    /// A conflict proves this ID belongs to different content. Persist a
+    /// replacement before retry, retaining the pinned body and boundary.
+    pub fn renew_conflicting_id(&self, max_id: i64, old: u64) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().expect("spool lock poisoned");
+        conn.execute(
+            "UPDATE shipment_identity SET nonce=random() WHERE max_id=?1 AND nonce=?2",
+            params![max_id, old as i64],
+        )?;
+        Ok(())
     }
 
     pub fn ack_up_to(&self, max_id: i64) -> rusqlite::Result<usize> {
@@ -242,6 +316,23 @@ impl LocalSpool {
 
     pub fn save_checkpoint(&self, path: &str, inode: u64, offset: u64) -> rusqlite::Result<()> {
         let conn = self.conn.lock().expect("spool lock poisoned");
+        Self::write_checkpoint(&conn, path, inode, offset)
+    }
+
+    pub fn evictions(&self) -> rusqlite::Result<u64> {
+        self.conn.lock().expect("spool lock poisoned").query_row(
+            "SELECT evictions FROM spool_losses WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    fn write_checkpoint(
+        conn: &Connection,
+        path: &str,
+        inode: u64,
+        offset: u64,
+    ) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO checkpoints (path, inode, offset) VALUES (?1, ?2, ?3)
              ON CONFLICT(path) DO UPDATE SET inode = excluded.inode, offset = excluded.offset",

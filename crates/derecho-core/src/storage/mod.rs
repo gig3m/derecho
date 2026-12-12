@@ -1,3 +1,4 @@
+pub mod intake;
 pub mod migrations;
 pub mod query;
 pub mod reclassify;
@@ -31,8 +32,18 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     pub fn open(cfg: WriterConfig) -> Result<Self, StorageError> {
+        Self::open_inner(cfg, true)
+    }
+
+    /// CLI catalog imports and reclassification must not replay another
+    /// process's in-flight inbox.
+    pub fn open_maintenance(cfg: WriterConfig) -> Result<Self, StorageError> {
+        Self::open_inner(cfg, false)
+    }
+
+    fn open_inner(cfg: WriterConfig, ingest: bool) -> Result<Self, StorageError> {
         let db_path = cfg.db_path.clone();
-        let writer = WriterHandle::spawn(cfg)?;
+        let writer = WriterHandle::open(cfg, ingest)?;
 
         let manager = SqliteConnectionManager::file(&db_path)
             .with_flags(OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)

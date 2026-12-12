@@ -5,8 +5,11 @@ use derecho_core::hash::{DailySaltStore, utc_day};
 use derecho_core::logparse::{is_noise_hit, parse_log_line};
 use derecho_core::wire::{EventSource, IngestEvent};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+// Includes the newline. Drain oversized records without retaining their contents.
+const MAX_RECORD_BYTES: usize = 256 * 1024;
 const MAX_LINES_PER_POLL: usize = 2000;
 
 #[cfg(unix)]
@@ -20,7 +23,7 @@ fn file_inode(_meta: &std::fs::Metadata) -> u64 {
     0
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TailCursor {
     pub inode: u64,
     pub offset: u64,
@@ -126,19 +129,44 @@ fn read_lines_into(
 ) -> std::io::Result<()> {
     let mut cloned = file.try_clone()?;
     cloned.seek(SeekFrom::Start(*offset))?;
-    let mut reader = BufReader::new(cloned);
-    let mut line = String::new();
-
+    // Poll a finite snapshot even if a producer keeps appending without a newline.
+    let available = cloned.metadata()?.len().saturating_sub(*offset);
+    let mut reader = BufReader::new(cloned.take(available));
+    let mut line = Vec::new();
+    let mut rejected = 0u64;
     while *lines_read < MAX_LINES_PER_POLL {
         line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || !line.ends_with('\n') {
+        let mut consumed = 0u64;
+        let complete = loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break false;
+            }
+            let end = chunk.iter().position(|&c| c == b'\n');
+            let n = end.map_or(chunk.len(), |i| i + 1);
+            consumed += n as u64;
+            if consumed <= MAX_RECORD_BYTES as u64 {
+                line.extend_from_slice(&chunk[..n]);
+            }
+            reader.consume(n);
+            if end.is_some() {
+                break true;
+            }
+        };
+        if !complete {
             break;
         }
-        *offset += n as u64;
+        *offset += consumed;
         *lines_read += 1;
-
-        let Some(hit) = parse_log_line(source.format, &line) else {
+        if consumed <= MAX_RECORD_BYTES as u64 && line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Some(hit) = (consumed <= MAX_RECORD_BYTES as u64)
+            .then(|| std::str::from_utf8(&line).ok())
+            .flatten()
+            .and_then(|text| parse_log_line(source.format, text))
+        else {
+            rejected += 1;
             continue;
         };
 
@@ -186,5 +214,15 @@ fn read_lines_into(
         }
     }
 
+    if rejected > 0 {
+        // Count attempts, including rereads under backpressure. Warn on the
+        // first failure and when the total crosses a power of two.
+        static REJECTED: AtomicU64 = AtomicU64::new(0);
+        let previous = REJECTED.fetch_add(rejected, Ordering::Relaxed);
+        let total = previous.wrapping_add(rejected);
+        if previous.leading_zeros() != total.leading_zeros() {
+            tracing::warn!(path=%source.path.display(), rejected, process_total=total, "unparsed or oversized log records");
+        }
+    }
     Ok(())
 }

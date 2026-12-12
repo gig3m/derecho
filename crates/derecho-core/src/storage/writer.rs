@@ -1,3 +1,4 @@
+use super::intake::{self, Admission, Origin};
 use crate::classify::apply_hub_authority;
 use crate::dedup::{BurstScannerDetector, SlidingDeduplicator};
 use crate::hash::utc_day;
@@ -21,6 +22,11 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub enum WriterMsg {
     Events(Vec<IngestEvent>),
+    Admit {
+        origin: Origin,
+        events: Vec<IngestEvent>,
+        reply: tokio::sync::oneshot::Sender<Admission>,
+    },
     AgentHeartbeat {
         agent_id: String,
         version: String,
@@ -53,13 +59,18 @@ pub struct WriterConfig {
 }
 
 pub struct WriterHandle {
-    tx: SyncSender<WriterMsg>,
+    pub(super) tx: SyncSender<WriterMsg>,
+    pub(super) ingest: bool,
     retention: Arc<(AtomicU32, AtomicU32)>,
     join: Option<JoinHandle<()>>,
 }
 
 impl WriterHandle {
     pub fn spawn(cfg: WriterConfig) -> rusqlite::Result<Self> {
+        Self::open(cfg, true)
+    }
+
+    pub(super) fn open(cfg: WriterConfig, ingest: bool) -> rusqlite::Result<Self> {
         // Ensure parent directory exists and migrations succeed synchronously before returning.
         if let Some(parent) = cfg.db_path.parent()
             && !parent.as_os_str().is_empty()
@@ -69,6 +80,44 @@ impl WriterHandle {
         let conn = Connection::open(&cfg.db_path)?;
         apply_migrations(&conn)?;
         tighten_db_permissions(&cfg.db_path);
+        // Serialize replay with shutdown, including asynchronous Cloud LRU
+        // eviction. Never use an advisory lock on the SQLite file itself.
+        let lease = if ingest && cfg.db_path != std::path::Path::new(":memory:") {
+            let lease = (|| -> std::io::Result<_> {
+                let mut name = cfg.db_path.canonicalize()?.into_os_string();
+                name.push(".writer.lock");
+                let file = std::fs::File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(name)?;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match file.try_lock() {
+                        Ok(()) => break,
+                        Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Ok(file)
+            })()
+            .map_err(|e| {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some(format!("cannot acquire inbox writer lock: {e}")),
+                )
+            })?;
+            Some(lease)
+        } else {
+            None
+        };
+        let recovered = if ingest {
+            intake::recover(&conn)?
+        } else {
+            Vec::new()
+        };
 
         let retention = Arc::new((
             AtomicU32::new(cfg.retention_days),
@@ -79,10 +128,14 @@ impl WriterHandle {
         let (tx, rx) = mpsc::sync_channel::<WriterMsg>(256);
         let join = thread::Builder::new()
             .name("derecho-writer".to_string())
-            .spawn(move || run_writer_loop(conn, rx, cfg, loop_retention))
+            .spawn(move || {
+                let _lease = lease;
+                run_writer_loop(conn, rx, cfg, loop_retention, recovered)
+            })
             .expect("failed to spawn derecho-writer thread");
 
         Ok(Self {
+            ingest,
             tx,
             retention,
             join: Some(join),
@@ -193,6 +246,7 @@ fn run_writer_loop(
     rx: mpsc::Receiver<WriterMsg>,
     cfg: WriterConfig,
     retention: Arc<(AtomicU32, AtomicU32)>,
+    recovered: Vec<(i64, IngestEvent)>,
 ) {
     let flush_interval = Duration::from_millis(cfg.flush_interval_ms.max(50));
     let mut dedup = SlidingDeduplicator::new(cfg.dedup_window_secs);
@@ -215,19 +269,51 @@ fn run_writer_loop(
         Option<SyncSender<Result<ReclassifyReport, String>>>,
     )> = None;
 
+    let mut deferred = None;
+    let mut recovery = Some(recovered).filter(|v| !v.is_empty());
     loop {
         let timeout = if active_reclassify.is_some() {
             Duration::ZERO
         } else {
             flush_interval.saturating_sub(last_flush.elapsed())
         };
-        match rx.recv_timeout(timeout) {
-            Ok(WriterMsg::Events(events)) => {
+        let message = if recovery.is_some() {
+            Ok(WriterMsg::Events(Vec::new()))
+        } else if let Some(msg) = deferred.take() {
+            Ok(msg)
+        } else {
+            rx.recv_timeout(timeout)
+        };
+        match message {
+            Ok(msg @ (WriterMsg::Events(_) | WriterMsg::Admit { .. })) => {
                 let now_ts = Utc::now().timestamp();
-                for mut ev in events {
-                    apply_hub_authority(&mut ev);
+                // Never discard a durable row to make room for new work.
+                if ready_buf.len() >= max_retry_buf {
+                    flush_batch(&mut conn, &mut ready_buf, &mut dedup.completed);
+                    if !ready_buf.is_empty() {
+                        tracing::warn!("analytics backlog full, rejecting new events");
+                        continue;
+                    }
+                }
+                let events: Vec<_> = if let Some(rows) = recovery.take() {
+                    rows.into_iter().map(|(id, ev)| (Some(id), ev)).collect()
+                } else if let WriterMsg::Events(events) = msg {
+                    events
+                        .into_iter()
+                        .map(|mut ev| {
+                            apply_hub_authority(&mut ev);
+                            (None, ev)
+                        })
+                        .collect()
+                } else {
+                    intake::accept_group(&mut conn, msg, &rx, &mut deferred, now_ts)
+                        .into_iter()
+                        .map(|(id, ev)| (Some(id), ev))
+                        .collect()
+                };
+                for (id, ev) in events {
                     burst.record_verified(&ev);
-                    if let Some(mut ready) = dedup.push(ev, now_ts) {
+                    if let Some(mut ready) = dedup.push_tracked(ev, now_ts, id) {
                         burst.observe_and_classify(&mut ready);
                         ready_buf.push(ready);
                     }
@@ -242,7 +328,7 @@ fn run_writer_loop(
                 }
                 if ready_buf.len() >= cfg.flush_batch_size || last_flush.elapsed() >= flush_interval
                 {
-                    flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                    flush_batch(&mut conn, &mut ready_buf, &mut dedup.completed);
                     last_flush = Instant::now();
                 }
                 if last_prune.elapsed() >= Duration::from_secs(3600) {
@@ -278,7 +364,7 @@ fn run_writer_loop(
                     burst.observe_and_classify(&mut ready);
                     ready_buf.push(ready);
                 }
-                flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                flush_batch(&mut conn, &mut ready_buf, &mut dedup.completed);
                 last_flush = Instant::now();
                 last_dedup_drain = Instant::now();
                 let _ = done.send(());
@@ -288,7 +374,7 @@ fn run_writer_loop(
                     burst.observe_and_classify(&mut ready);
                     ready_buf.push(ready);
                 }
-                flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                flush_batch(&mut conn, &mut ready_buf, &mut dedup.completed);
                 last_flush = Instant::now();
                 last_dedup_drain = Instant::now();
                 if let Some((_, Some(prev_reply))) = active_reclassify.take() {
@@ -301,7 +387,7 @@ fn run_writer_loop(
                     burst.observe_and_classify(&mut ready);
                     ready_buf.push(ready);
                 }
-                flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                flush_batch(&mut conn, &mut ready_buf, &mut dedup.completed);
                 let _ = done.send(());
                 break;
             }
@@ -345,7 +431,7 @@ fn run_writer_loop(
                 }
                 last_dedup_drain = Instant::now();
                 if !ready_buf.is_empty() {
-                    flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                    flush_batch(&mut conn, &mut ready_buf, &mut dedup.completed);
                 }
                 last_flush = Instant::now();
 
@@ -359,7 +445,7 @@ fn run_writer_loop(
             }
             Err(RecvTimeoutError::Disconnected) => {
                 ready_buf.extend(dedup.drain_all());
-                flush_batch(&mut conn, &mut ready_buf, max_retry_buf);
+                flush_batch(&mut conn, &mut ready_buf, &mut dedup.completed);
                 break;
             }
         }
@@ -414,6 +500,10 @@ fn prune_old_raw_events(
     rollup_retention_days: Option<u32>,
 ) -> rusqlite::Result<usize> {
     let now = Utc::now().timestamp();
+    conn.execute(
+        "DELETE FROM ingest_receipts WHERE received_at < ?1",
+        [now - 7 * 86400],
+    )?;
     // Always purge persisted daily salts older than yesterday from kv_settings,
     // even when raw_events retention is disabled (`retention_days == 0`).
     let min_salt_day = crate::hash::prev_utc_day(utc_day(now));
@@ -492,18 +582,17 @@ fn tighten_db_permissions(db_path: &std::path::Path) {
 #[cfg(not(unix))]
 fn tighten_db_permissions(_db_path: &std::path::Path) {}
 
-fn flush_batch(conn: &mut Connection, buf: &mut Vec<IngestEvent>, max_retry_buf: usize) {
+fn flush_batch(conn: &mut Connection, buf: &mut Vec<IngestEvent>, completed: &mut Vec<i64>) {
     if buf.is_empty() {
         return;
     }
-    match write_events_tx(conn, buf) {
-        Ok(()) => buf.clear(),
+    match commit_events(conn, buf, completed) {
+        Ok(()) => {
+            buf.clear();
+            completed.clear();
+        }
         Err(e) => {
             tracing::error!(error = %e, count = buf.len(), "failed to flush batch to SQLite; retaining for retry");
-            if buf.len() > max_retry_buf {
-                let drop_count = buf.len() - max_retry_buf;
-                buf.drain(0..drop_count);
-            }
         }
     }
 }
@@ -512,8 +601,25 @@ pub(super) fn excluded_ai_status(status: i64) -> bool {
     ((300..400).contains(&status) && status != 304) || status == 404
 }
 
+#[cfg(test)]
 fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::Result<()> {
+    commit_events(conn, events, &[])
+}
+
+fn commit_events(
+    conn: &mut Connection,
+    events: &[IngestEvent],
+    completed: &[i64],
+) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    {
+        let mut delete = tx.prepare_cached("DELETE FROM ingest_inbox WHERE id=?1")?;
+        for id in completed {
+            if delete.execute([id])? != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+        }
+    }
     let mut unrecognised_signers: HashMap<(String, i64), HashSet<String>> = HashMap::new();
     // Pre-seed distinct unrecognised signer counts for any (site_id, hour_ts) present in this batch
     // that contains an UnverifiedSignature event so the per-site-per-hour cap holds across batches.
@@ -638,10 +744,12 @@ fn write_events_tx(conn: &mut Connection, events: &[IngestEvent]) -> rusqlite::R
                  hits = stats_campaigns_hourly.hits + 1",
         )?;
 
+        // ORDER BY ... LIMIT can otherwise make SQLite scan every session
+        // for this site in start order on each new visitor.
         let mut session_lookup_stmt = tx.prepare_cached(
-            "SELECT id FROM sessions
+            "SELECT id FROM sessions INDEXED BY idx_sessions_site_visitor_last
              WHERE site_id = ?1 AND visitor_hash = ?2
-               AND ?3 >= started_ts - 1800 AND ?3 <= last_ts + 1800
+               AND ?3 >= started_ts - 1800 AND last_ts >= ?3 - 1800
              ORDER BY started_ts ASC
              LIMIT 2",
         )?;

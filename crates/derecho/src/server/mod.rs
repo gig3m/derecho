@@ -61,14 +61,12 @@ pub fn build_router(state: AppState) -> Router {
         .layer(RequestBodyLimitLayer::new(8 * 1024))
         .layer(public_cors);
 
-    let batch_dedup = Arc::new(ingest::BatchIdDeduper::default());
     let agent_ingest = Router::new()
         .route("/ingest/v1/salt", get(ingest::handle_get_salt))
         .route("/ingest/v1/bot-ips", get(ingest::handle_get_bot_ips))
         .route("/ingest/v1/catalog", get(ingest::handle_get_catalog))
         .route("/ingest/v1/sites", get(ingest::handle_get_sites))
         .route("/ingest/v1/batch", post(ingest::handle_batch))
-        .layer(axum::Extension(batch_dedup))
         .layer(RequestBodyLimitLayer::new(4 * 1024 * 1024));
 
     let api_routes = Router::new()

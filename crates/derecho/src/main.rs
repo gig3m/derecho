@@ -246,7 +246,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::ConfigImport => {
             let cfg = Config::from_file(&cli.config)?;
-            let store = derecho_core::storage::SqliteStore::open(WriterConfig {
+            let store = derecho_core::storage::SqliteStore::open_maintenance(WriterConfig {
                 db_path: cfg.server.db_path.clone(),
                 flush_interval_ms: cfg.server.flush_interval_ms,
                 flush_batch_size: cfg.server.flush_batch_size,
@@ -352,7 +352,7 @@ async fn main() -> anyhow::Result<()> {
                 derecho_core::agents::set_config_agents(cfg.server.custom_agents.clone())
                     .map_err(|e| anyhow::anyhow!(e))?;
             }
-            let store = derecho_core::storage::SqliteStore::open(WriterConfig {
+            let store = derecho_core::storage::SqliteStore::open_maintenance(WriterConfig {
                 db_path: cfg.server.db_path.clone(),
                 flush_interval_ms: cfg.server.flush_interval_ms,
                 flush_batch_size: cfg.server.flush_batch_size,

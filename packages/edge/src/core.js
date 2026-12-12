@@ -296,7 +296,9 @@ async function getDailySalt(hubUrl, token, siteId, day, { maxRetries = 2, retryB
   }
   if (!data) {
     const info = { stage: "salt", status, attempts, error };
-    if (onDeliveryError) onDeliveryError(info);
+    if (onDeliveryError) {
+      try { await onDeliveryError(info); } catch {}
+    }
     else console.error("[derecho-edge] salt fetch failed", info);
     return null;
   }
@@ -647,7 +649,7 @@ export function createEdgeBridge(opts) {
     const info = { status: lastStatus, attempts: maxRetries + 1, error: lastError };
     if (onDeliveryError) {
       try {
-        onDeliveryError(info);
+        await onDeliveryError(info);
       } catch {}
     } else if (typeof console !== "undefined" && typeof console.error === "function") {
       console.error("[derecho-edge] failed to deliver event", info);

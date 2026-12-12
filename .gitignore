@@ -10,3 +10,4 @@
 derecho.toml
 .env
 TASKS.md
+*.writer.lock

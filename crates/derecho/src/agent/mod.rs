@@ -10,6 +10,7 @@ use derecho_core::config::Config;
 use derecho_core::geo::{GeoIpHolder, GeoIpResolver};
 use derecho_core::hash::DailySaltStore;
 use derecho_core::storage::SqliteStore;
+use derecho_core::storage::intake::{self, Admission, Origin};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -83,7 +84,7 @@ pub async fn run_agent(
     let mut states: HashMap<String, TailState> = HashMap::new();
     for src in &config.agent.sources {
         let key = src.path.to_string_lossy().to_string();
-        if let Ok(Some((inode, offset))) = spool.get_checkpoint(&key) {
+        if let Some((inode, offset)) = spool.get_checkpoint(&key)? {
             states.insert(
                 key,
                 TailState {
@@ -159,21 +160,16 @@ pub async fn run_agent(
             let prev = states.get(&key);
             match poll_log_source(src, prev, &active_cfg, &salts, active_geo.as_deref()) {
                 Ok((events, next)) => {
-                    let persisted = if events.is_empty() {
-                        true
-                    } else {
-                        match spool.push_events(&events) {
-                            Ok(_) => true,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "failed to push events to local spool; holding cursor");
-                                false
-                            }
+                    let cursor = next.cursor;
+                    if events.is_empty() && prev.is_some_and(|p| p.cursor == cursor) {
+                        states.insert(key, next);
+                        continue;
+                    }
+                    match spool.push_poll(&events, &key, cursor.inode, cursor.offset) {
+                        Ok(_) => {
+                            states.insert(key, next);
                         }
-                    };
-                    if persisted {
-                        let cursor = next.cursor;
-                        states.insert(key.clone(), next);
-                        let _ = spool.save_checkpoint(&key, cursor.inode, cursor.offset);
+                        Err(e) => tracing::warn!(error=%e,"failed to persist poll; holding cursor"),
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -246,7 +242,7 @@ pub async fn run_agent(
 }
 
 /// Run local log tailing directly into `SqliteStore` for `standalone` mode (zero network hop),
-/// persisting file checkpoints in `spool_path` so restarts do not replay already-ingested logs.
+/// persisting file checkpoints atomically with inbox rows. Import old spool cursors on upgrade.
 pub async fn run_standalone_tailers(
     config: Arc<Config>,
     catalog: derecho_core::catalog::RuntimeCatalog,
@@ -257,23 +253,17 @@ pub async fn run_standalone_tailers(
     if config.agent.sources.is_empty() {
         return;
     }
-    let checkpoint_store =
-        LocalSpool::open(&config.agent.spool_path, config.agent.spool_max_mb).ok();
-    let mut states: HashMap<String, TailState> = HashMap::new();
-    if let Some(ref cs) = checkpoint_store {
-        for src in &config.agent.sources {
-            let key = src.path.to_string_lossy().to_string();
-            if let Ok(Some((inode, offset))) = cs.get_checkpoint(&key) {
-                states.insert(
-                    key,
-                    TailState {
-                        cursor: TailCursor { inode, offset },
-                        open_file: None,
-                    },
-                );
+    let mut delay = Duration::from_secs(1);
+    let mut states = loop {
+        match load_standalone_checkpoints(&config, &store).await {
+            Ok(loaded) => break loaded,
+            Err(e) => {
+                tracing::error!(error=%e, retry_secs=delay.as_secs(), "standalone log collection paused until checkpoints are readable");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(60));
             }
         }
-    }
+    };
 
     let interval = Duration::from_millis(config.agent.flush_interval_ms.clamp(200, 10_000));
 
@@ -284,25 +274,74 @@ pub async fn run_standalone_tailers(
         for src in &config.agent.sources {
             let key = src.path.to_string_lossy().to_string();
             let prev = states.get(&key);
-            if let Ok((events, next)) =
-                poll_log_source(src, prev, &tick_cfg, &salts, active_geo.as_deref())
-            {
-                let accepted = if events.is_empty() {
-                    true
-                } else {
-                    store.writer().try_send_events(events)
-                };
-                if accepted {
-                    let cursor = next.cursor;
-                    states.insert(key.clone(), next);
-                    if let Some(ref cs) = checkpoint_store {
-                        let _ = cs.save_checkpoint(&key, cursor.inode, cursor.offset);
+            match poll_log_source(src, prev, &tick_cfg, &salts, active_geo.as_deref()) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::debug!(path=%key,"standalone source not present")
+                }
+                Err(e) => tracing::warn!(error=%e,path=%key,"failed to poll standalone source"),
+                Ok((events, next)) => {
+                    if events.is_empty() && prev.is_some_and(|p| p.cursor == next.cursor) {
+                        states.insert(key, next);
+                        continue;
                     }
-                } else {
-                    tracing::warn!(path = %key, "writer channel full; holding standalone log cursor");
+                    let cursor = next.cursor;
+                    let origin = Origin::log(&key, cursor.inode, cursor.offset);
+                    if store.writer().admit(origin, events).await == Admission::Stored {
+                        states.insert(key, next);
+                    } else {
+                        tracing::warn!(path = %key, "inbox unavailable; holding standalone log cursor");
+                    }
                 }
             }
         }
         tokio::time::sleep(interval).await;
     }
+}
+
+async fn load_standalone_checkpoints(
+    config: &Config,
+    store: &SqliteStore,
+) -> anyhow::Result<HashMap<String, TailState>> {
+    let mut states = HashMap::new();
+    let mut legacy = None;
+    for src in &config.agent.sources {
+        let key = src.path.to_string_lossy().to_string();
+        let saved = {
+            let db = store.read_conn()?;
+            intake::checkpoint(&db, &key)?
+        };
+        let cursor = match saved {
+            Some(cursor) => Some(cursor),
+            None if config.agent.spool_path.try_exists()? => {
+                if legacy.is_none() {
+                    legacy = Some(LocalSpool::open(
+                        &config.agent.spool_path,
+                        config.agent.spool_max_mb,
+                    )?);
+                }
+                let saved = legacy.as_ref().unwrap().get_checkpoint(&key)?;
+                if let Some((inode, offset)) = saved
+                    && store
+                        .writer()
+                        .admit(Origin::log(&key, inode, offset), Vec::new())
+                        .await
+                        != Admission::Stored
+                {
+                    anyhow::bail!("could not migrate standalone cursor");
+                }
+                saved
+            }
+            None => None,
+        };
+        if let Some((inode, offset)) = cursor {
+            states.insert(
+                key,
+                TailState {
+                    cursor: TailCursor { inode, offset },
+                    open_file: None,
+                },
+            );
+        }
+    }
+    Ok(states)
 }

@@ -357,6 +357,10 @@ pub fn ignored_page(path: &str, rules: &[String]) -> bool {
 /// Edge bridges cannot see the site's configuration. Apply the same rule
 /// at the hub, including the explicit custom-event exception.
 pub fn accepts_batch_event(event: &IngestEvent, rules: &[String]) -> bool {
+    // Invalid timestamps cannot safely participate in hour and window arithmetic on replay.
+    if chrono::DateTime::from_timestamp(event.ts, 0).is_none() {
+        return false;
+    }
     event
         .event_name
         .as_deref()

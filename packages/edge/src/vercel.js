@@ -18,13 +18,23 @@ export function createVercelMiddleware(options = {}) {
       token: options.token || env.DERECHO_AGENT_TOKEN,
       siteId: options.siteId || env.DERECHO_SITE_ID || "default",
       selfHosts: options.selfHosts,
+      maxRetries: options.maxRetries,
+      retryBaseMs: options.retryBaseMs,
+      onDeliveryError: options.onDeliveryError,
       platform: "vercel-edge",
     });
 
     const country = request.headers.get("x-vercel-ip-country") || undefined;
     const region = request.headers.get("x-vercel-ip-country-region") || undefined;
     const rawCity = request.headers.get("x-vercel-ip-city");
-    const city = rawCity ? decodeURIComponent(rawCity) : undefined;
+    let city;
+    if (rawCity) {
+      try {
+        city = decodeURIComponent(rawCity);
+      } catch {
+        // Bad optional location metadata must never interrupt the site.
+      }
+    }
     const waitUntil =
       options.waitUntil || (event && typeof event.waitUntil === "function" ? (p) => event.waitUntil(p) : undefined);
 

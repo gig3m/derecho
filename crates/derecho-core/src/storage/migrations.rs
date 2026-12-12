@@ -308,6 +308,24 @@ FROM (
 ) AS r WHERE h.site_id=r.site_id AND h.hour_ts=r.hour_ts AND h.bot_name=r.name AND h.status_class=r.class;
 "#;
 
+const V14_SCHEMA: &str = r#"
+CREATE TABLE ingest_inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payload BLOB NOT NULL
+);
+CREATE TABLE ingest_receipts (
+    identity BLOB PRIMARY KEY,
+    digest BLOB NOT NULL,
+    received_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX ingest_receipts_age ON ingest_receipts(received_at);
+CREATE TABLE log_checkpoints (
+    source BLOB PRIMARY KEY,
+    inode INTEGER NOT NULL,
+    offset INTEGER NOT NULL
+) WITHOUT ROWID;
+"#;
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (2, V2_SCHEMA),
     (3, V3_SCHEMA),
@@ -321,6 +339,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (11, V11_SCHEMA),
     (12, V12_SCHEMA),
     (13, V13_SCHEMA),
+    (14, V14_SCHEMA),
 ];
 
 pub fn apply_migrations(conn: &Connection) -> rusqlite::Result<()> {

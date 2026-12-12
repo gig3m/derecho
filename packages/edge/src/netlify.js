@@ -17,6 +17,9 @@ export function createNetlifyEdgeHandler(options = {}) {
       token: options.token || envGet("DERECHO_AGENT_TOKEN"),
       siteId: options.siteId || envGet("DERECHO_SITE_ID") || "default",
       selfHosts: options.selfHosts,
+      maxRetries: options.maxRetries,
+      retryBaseMs: options.retryBaseMs,
+      onDeliveryError: options.onDeliveryError,
       platform: "netlify-edge",
     });
 

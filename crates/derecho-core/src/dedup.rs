@@ -14,6 +14,7 @@ struct DedupKey {
 struct PendingEntry {
     event: IngestEvent,
     received_at: i64,
+    inbox_id: Option<i64>,
 }
 
 /// Symmetric sliding-window deduplicator for two-vector ingestion (server-side agent hits
@@ -27,6 +28,7 @@ pub struct SlidingDeduplicator {
     window_secs: i64,
     max_pending: usize,
     pending: HashMap<DedupKey, PendingEntry>,
+    pub(crate) completed: Vec<i64>,
 }
 
 impl SlidingDeduplicator {
@@ -39,12 +41,24 @@ impl SlidingDeduplicator {
             window_secs: window_secs.max(0),
             max_pending: max_pending.max(1),
             pending: HashMap::new(),
+            completed: Vec::new(),
         }
     }
 
     /// Push a normalized event. Returns `Some(event)` if ready to commit immediately,
     /// or `None` if held in the sliding window awaiting a potential counterpart.
     pub fn push(&mut self, ev: IngestEvent, now_ts: i64) -> Option<IngestEvent> {
+        self.push_tracked(ev, now_ts, None)
+    }
+
+    // A merged hit consumes both journal rows. A same-source repeat
+    // releases only the previous row and keeps the new one pending.
+    pub(crate) fn push_tracked(
+        &mut self,
+        ev: IngestEvent,
+        now_ts: i64,
+        inbox_id: Option<i64>,
+    ) -> Option<IngestEvent> {
         // Browser-like page reads (`Signed`, `UnverifiedSignature`, `Network`, or `None`/Human)
         // enter the sliding window so signing browser agents merge log + beacon hits instead of
         // double-counting. Declared bots (rungs 2-4), pattern bots, custom events, pixel hits,
@@ -67,6 +81,7 @@ impl SlidingDeduplicator {
                 && (ev.status >= 400 || ((300..400).contains(&ev.status) && ev.status != 304)))
             || matches!(ev.source, EventSource::Hybrid | EventSource::Pixel)
         {
+            self.completed.extend(inbox_id);
             return Some(ev);
         }
 
@@ -77,10 +92,12 @@ impl SlidingDeduplicator {
         };
 
         if let Some(existing) = self.pending.get(&key) {
-            let within_event_window = (ev.ts - existing.event.ts).abs() <= self.window_secs;
+            let within_event_window = ev.ts.abs_diff(existing.event.ts) <= self.window_secs as u64;
             if existing.event.source != ev.source && within_event_window {
                 // Counterpart arrived within event-time window! Merge into Hybrid and emit immediately.
                 let existing = self.pending.remove(&key).unwrap();
+                self.completed.extend(existing.inbox_id);
+                self.completed.extend(inbox_id);
                 return Some(merge_events(existing.event, ev));
             }
             // Either same source repeated or stale pending entry: emit older, hold newer.
@@ -91,14 +108,17 @@ impl SlidingDeduplicator {
                     PendingEntry {
                         event: ev,
                         received_at: now_ts,
+                        inbox_id,
                     },
                 )
                 .unwrap();
+            self.completed.extend(prev.inbox_id);
             return Some(prev.event);
         }
 
         // Bound pending map memory under high-cardinality public traffic.
         if self.pending.len() >= self.max_pending {
+            self.completed.extend(inbox_id);
             return Some(ev);
         }
 
@@ -107,6 +127,7 @@ impl SlidingDeduplicator {
             PendingEntry {
                 event: ev,
                 received_at: now_ts,
+                inbox_id,
             },
         );
         None
@@ -124,6 +145,7 @@ impl SlidingDeduplicator {
             .collect();
         for key in expired_keys {
             if let Some(entry) = self.pending.remove(&key) {
+                self.completed.extend(entry.inbox_id);
                 ready.push(entry.event);
             }
         }
@@ -132,7 +154,13 @@ impl SlidingDeduplicator {
 
     /// Drain everything (used on graceful shutdown or explicit flush in tests).
     pub fn drain_all(&mut self) -> Vec<IngestEvent> {
-        self.pending.drain().map(|(_, entry)| entry.event).collect()
+        self.pending
+            .drain()
+            .map(|(_, entry)| {
+                self.completed.extend(entry.inbox_id);
+                entry.event
+            })
+            .collect()
     }
 
     pub fn pending_len(&self) -> usize {

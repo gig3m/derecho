@@ -244,7 +244,7 @@ impl HubShipper {
             agent_id: self.agent_id.clone(),
             version: shipment.version,
             spool_depth,
-            batch_id: max_id.map(|id| id.max(0) as u64),
+            batch_id: shipment.batch_id,
             events,
         };
         let json = serde_json::to_vec(&payload)?;
@@ -262,6 +262,17 @@ impl HubShipper {
         }
 
         let resp = req.send().await?;
+        if resp.status() == reqwest::StatusCode::CONFLICT
+            && let (Some(id), Some(nonce)) = (max_id, payload.batch_id)
+        {
+            if resp.text().await? != "batch id reused with different events" {
+                anyhow::bail!("unexpected conflict from upstream; keeping shipment identity");
+            }
+            spool.renew_conflicting_id(id, nonce)?;
+            anyhow::bail!(
+                "hub reported conflicting shipment identity for row {id}; retrying pinned batch with a fresh ID"
+            );
+        }
         if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE
             && let Some(id) = max_id
         {

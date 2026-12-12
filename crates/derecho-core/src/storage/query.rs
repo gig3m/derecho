@@ -1116,6 +1116,35 @@ pub fn query_live_visitors_verified(
     )
 }
 
+/// Reports use whole hourly buckets. Presets pass an exact duration ending
+/// now (including the current bucket). Calendar ranges pass inclusive bounds,
+/// e.g. midnight through 23:59:59, and include both boundary buckets.
+/// Exact hour multiples are indistinguishable from presets in this API.
+struct ReportHours {
+    current_start: i64,
+    previous_start: i64,
+    previous_end: i64,
+}
+
+fn report_hours(from: i64, to: i64) -> ReportHours {
+    let last = to - to.rem_euclid(3600);
+    let duration = to - from;
+    let current_start = if duration > 0 && duration % 3600 == 0 {
+        last - duration + 3600
+    } else {
+        (from - from.rem_euclid(3600)).min(last)
+    };
+    aligned_hours(current_start, last)
+}
+
+fn aligned_hours(current_start: i64, last: i64) -> ReportHours {
+    ReportHours {
+        current_start,
+        previous_start: current_start - (last - current_start + 3600),
+        previous_end: current_start - 1,
+    }
+}
+
 /// Returns true if `site_id` has any browser-confirmed (`hybrid` or `js`) views in the
 /// aligned N-hour window ending at `to_ts` (matching `query_site_report_filtered` & `query_fleet_overview`).
 pub fn site_has_browser_data(
@@ -1124,14 +1153,25 @@ pub fn site_has_browser_data(
     from_ts: i64,
     to_ts: i64,
 ) -> rusqlite::Result<bool> {
-    let hours_count = ((to_ts - from_ts) / 3600).max(1);
-    let to_hour = to_ts - to_ts.rem_euclid(3600);
-    let cur_from = to_hour - (hours_count - 1) * 3600;
+    browser_data_in_hours(
+        conn,
+        site_id,
+        report_hours(from_ts, to_ts).current_start,
+        to_ts,
+    )
+}
+
+fn browser_data_in_hours(
+    conn: &Connection,
+    site_id: &str,
+    cur_from: i64,
+    to_ts: i64,
+) -> rusqlite::Result<bool> {
     let count: i64 = conn.query_row(
         "SELECT COALESCE(SUM(hybrid_views + js_only_views), 0)
          FROM stats_hourly
          WHERE site_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3",
-        params![site_id, cur_from, to_hour],
+        params![site_id, cur_from, to_ts],
         |r| r.get(0),
     )?;
     Ok(count > 0)
@@ -1409,6 +1449,26 @@ pub fn query_site_report_filtered(
     limit: usize,
     filter: &ReportFilter,
 ) -> rusqlite::Result<SiteReport> {
+    report_in_hours(
+        conn,
+        site_id,
+        from_ts,
+        to_ts,
+        limit,
+        filter,
+        report_hours(from_ts, to_ts),
+    )
+}
+
+fn report_in_hours(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    limit: usize,
+    filter: &ReportFilter,
+    hours: ReportHours,
+) -> rusqlite::Result<SiteReport> {
     let live_since = chrono::Utc::now().timestamp() - 300;
     let live_visitors = if filter.verified_only {
         query_live_visitors_verified(conn, site_id, live_since)?
@@ -1417,11 +1477,11 @@ pub fn query_site_report_filtered(
     };
 
     // Align current and previous periods to identical N-hour bucket counts (e.g. 24 vs 24).
-    let hours_count = ((to_ts - from_ts) / 3600).max(1);
-    let to_hour = to_ts - to_ts.rem_euclid(3600);
-    let cur_from = to_hour - (hours_count - 1) * 3600;
-    let prev_to = cur_from - 1;
-    let prev_from = cur_from - hours_count * 3600;
+    let ReportHours {
+        current_start: cur_from,
+        previous_start: prev_from,
+        previous_end: prev_to,
+    } = hours;
 
     if filter.is_empty() {
         let previous = Some(query_overview(conn, site_id, prev_from, prev_to)?);
@@ -2061,24 +2121,79 @@ pub fn query_funnels(
     Ok(out)
 }
 
-fn compute_change_findings(
-    conn: &Connection,
-    site_id: &str,
-    from_ts: i64,
-    to_ts: i64,
-    report: &SiteReport,
-) -> rusqlite::Result<Vec<ChangeFinding>> {
-    let window = (to_ts - from_ts).max(3600);
-    let prev_to = from_ts - 1;
-    let prev_from = from_ts - window;
-    let mut findings: Vec<(i64, ChangeFinding)> = Vec::new();
+// Page rollups survive raw retention. Verified session attribution needs
+// the matching raw views, so guard those comparisons independently.
+fn has_verified_detail(conn: &Connection, period: &OverviewStats) -> rusqlite::Result<bool> {
+    if period.pageviews == 0 {
+        return Ok(true);
+    }
+    let oldest: Option<i64> = conn.query_row(
+        "SELECT MIN(ts) FROM raw_events WHERE site_id=?1",
+        [&period.site_id],
+        |r| r.get(0),
+    )?;
+    if oldest.is_some_and(|ts| ts <= period.from_ts) {
+        return Ok(true);
+    }
+    let retained: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM raw_events WHERE site_id=?1 AND ts BETWEEN ?2 AND ?3
+         AND traffic_kind='human' AND event_name IS NULL AND status < 500
+         AND source IN ('hybrid','js')",
+        params![period.site_id, period.from_ts, period.to_ts],
+        |r| r.get(0),
+    )?;
+    Ok(retained == period.pageviews)
+}
 
-    // 1. Page surges or drops compared to previous window (minimum floor = 10 views).
-    let prev_pages: std::collections::HashMap<String, i64> =
-        query_top_pages(conn, site_id, prev_from, prev_to, 50)?
-            .into_iter()
-            .map(|p| (p.path, p.pageviews))
-            .collect();
+fn traffic_changes(
+    conn: &Connection,
+    report: &SiteReport,
+    findings: &mut Vec<(i64, ChangeFinding)>,
+) -> rusqlite::Result<()> {
+    let Some(previous) = &report.previous else {
+        return Ok(());
+    };
+    let site_id = &report.overview.site_id;
+    let (prev_from, prev_to) = (previous.from_ts, previous.to_ts);
+    let verified = report.readership.has_browser;
+    // A change in capture mode cannot establish a change in readership.
+    if previous.has_browser_data() != verified
+        && previous.server_only_views + previous.verified_pageviews() > 0
+    {
+        return Ok(());
+    }
+
+    if verified && !has_verified_detail(conn, &report.overview)? {
+        return Ok(());
+    }
+
+    // Look up the displayed candidates directly. Log-heavy paths must not
+    // displace a browser page from a separately ranked previous top list.
+    let candidates: Vec<_> = report
+        .top_pages
+        .iter()
+        .take(10)
+        .filter(|p| p.pageviews >= 10)
+        .map(|p| &p.path)
+        .collect();
+    let mut prev_pages = BTreeMap::new();
+    if !candidates.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT path,SUM(CASE WHEN ?4 THEN js_only_views+hybrid_views ELSE pageviews END)
+             FROM stats_hourly WHERE site_id=?1 AND hour_ts BETWEEN ?2 AND ?3
+             AND path IN (SELECT value FROM json_each(?5)) GROUP BY path",
+        )?;
+        let mut rows = stmt.query(params![
+            site_id,
+            prev_from,
+            prev_to,
+            verified,
+            serde_json::json!(candidates).to_string()
+        ])?;
+        while let Some(row) = rows.next()? {
+            prev_pages.insert(row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
+        }
+    }
     for p in report.top_pages.iter().take(10) {
         let prev = *prev_pages.get(&p.path).unwrap_or(&0);
         if p.pageviews >= 10 && prev > 0 {
@@ -2114,50 +2229,80 @@ fn compute_change_findings(
         }
     }
 
-    // 2. Referrer surge (minimum floor = 5 hits).
-    let prev_refs: std::collections::HashMap<String, i64> =
-        query_top_referrers(conn, site_id, prev_from, prev_to, 30)?
-            .into_iter()
-            .map(|r| (r.referrer_host, r.hits))
-            .collect();
-    for r in report.top_referrers.iter().take(8) {
-        if r.referrer_host.is_empty() || r.referrer_host == DIRECT_REFERRER {
-            continue;
-        }
-        let prev = *prev_refs.get(&r.referrer_host).unwrap_or(&0);
-        if r.hits >= 5 && (prev == 0 || (r.hits as f64 / prev as f64) >= 1.8) {
+    // The headline and drilldown identify a host. Combine all attribution
+    // labels before ranking, and measure visits on both sides in browser mode.
+    if report.top_referrers.is_empty() || (verified && !has_verified_detail(conn, previous)?) {
+        return Ok(());
+    }
+    let (source, timestamp, weight) = if verified {
+        ("sessions", "started_ts", "1")
+    } else {
+        ("stats_referrers_hourly", "hour_ts", "hits")
+    };
+    let verified_clause = if verified {
+        "AND EXISTS (SELECT 1 FROM raw_events rv
+         WHERE rv.site_id = sessions.site_id AND rv.visitor_hash = sessions.visitor_hash
+         AND rv.traffic_kind = 'human' AND rv.event_name IS NULL AND rv.status < 500
+         AND rv.source IN ('hybrid', 'js') AND rv.ts BETWEEN sessions.started_ts AND sessions.last_ts)"
+    } else {
+        ""
+    };
+    let sql=format!(
+        "SELECT referrer_host,
+         SUM(CASE WHEN {timestamp} >= ?3 THEN {weight} ELSE 0 END) AS current_hits,
+         SUM(CASE WHEN {timestamp} < ?3 THEN {weight} ELSE 0 END)
+         FROM {source} WHERE site_id=?1 AND {timestamp} BETWEEN ?2 AND ?4
+         AND referrer_host != '' AND referrer_host != ?5 {verified_clause}
+         GROUP BY referrer_host HAVING current_hits >= 5 ORDER BY current_hits DESC,referrer_host LIMIT 8"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![
+        site_id,
+        prev_from,
+        report.overview.from_ts,
+        report.overview.to_ts,
+        DIRECT_REFERRER
+    ])?;
+    while let Some(row) = rows.next()? {
+        let host: String = row.get(0)?;
+        let hits: i64 = row.get(1)?;
+        let prev: i64 = row.get(2)?;
+        if prev == 0 || (hits as f64 / prev as f64) >= 1.8 {
             let headline = if prev == 0 {
-                format!("New traffic from {}", r.referrer_host)
+                format!("New traffic from {}", host)
             } else {
-                format!(
-                    "{} referrals up {:.1}x",
-                    r.referrer_host,
-                    r.hits as f64 / prev as f64
-                )
+                format!("{} referrals up {:.1}x", host, hits as f64 / prev as f64)
             };
+            let unit = if verified { "visits" } else { "hits" };
             let detail = if prev == 0 {
-                format!("{} visits in this period (none previously)", r.hits)
+                format!("{} {unit} in this period (none previously)", hits)
             } else {
-                format!("{} visits vs {} in the prior period", r.hits, prev)
+                format!("{} {unit} vs {} in the prior period", hits, prev)
             };
             findings.push((
-                r.hits * 2,
+                hits * 2,
                 ChangeFinding {
                     direction: "up".into(),
-                    audience: if r.ai_referral.is_some() {
-                        "Assistants".into()
-                    } else {
-                        "People".into()
-                    },
+                    audience: "People".into(),
                     headline,
                     detail,
                     filter_key: Some("referrer".into()),
-                    filter_val: Some(r.referrer_host.clone()),
+                    filter_val: Some(host),
                 },
             ));
             break;
         }
     }
+
+    Ok(())
+}
+
+fn compute_change_findings(
+    conn: &Connection,
+    report: &SiteReport,
+) -> rusqlite::Result<Vec<ChangeFinding>> {
+    let mut findings = Vec::new();
+    traffic_changes(conn, report, &mut findings)?;
 
     // 3. User-triggered AI assistant reading activity (floor = 3 fetches).
     let assistant_bots: Vec<&AiCrawlerStat> = report
@@ -2256,9 +2401,60 @@ pub fn query_site_report_auto_with_funnels(
     goals: &[GoalConfig],
     extra_funnels: &[FunnelConfig],
 ) -> rusqlite::Result<SiteReport> {
+    automatic_report(
+        conn,
+        site_id,
+        from_ts,
+        to_ts,
+        limit,
+        filter,
+        goals,
+        extra_funnels,
+        report_hours(from_ts, to_ts),
+    )
+}
+
+/// Inclusive UTC calendar bounds, even when "today" ends on an exact hour.
+/// The duration alone cannot distinguish that case from a rolling preset.
+pub fn query_calendar_report(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    limit: usize,
+    filter: &ReportFilter,
+    goals: &[GoalConfig],
+) -> rusqlite::Result<SiteReport> {
+    let first = from_ts - from_ts.rem_euclid(3600);
+    let last = to_ts - to_ts.rem_euclid(3600);
+    automatic_report(
+        conn,
+        site_id,
+        from_ts,
+        to_ts,
+        limit,
+        filter,
+        goals,
+        &[],
+        aligned_hours(first, last),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn automatic_report(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    limit: usize,
+    filter: &ReportFilter,
+    goals: &[GoalConfig],
+    extra_funnels: &[FunnelConfig],
+    hours: ReportHours,
+) -> rusqlite::Result<SiteReport> {
     let mut effective = filter.clone();
-    effective.verified_only = site_has_browser_data(conn, site_id, from_ts, to_ts)?;
-    let mut report = query_site_report_filtered(conn, site_id, from_ts, to_ts, limit, &effective)?;
+    effective.verified_only = browser_data_in_hours(conn, site_id, hours.current_start, to_ts)?;
+    let mut report = report_in_hours(conn, site_id, from_ts, to_ts, limit, &effective, hours)?;
     let report_from = report.overview.from_ts;
     if !goals.is_empty() {
         report.goals = query_goals(
@@ -2272,7 +2468,7 @@ pub fn query_site_report_auto_with_funnels(
         )?;
     }
     if !filter.has_drilldown() {
-        report.changes = compute_change_findings(conn, site_id, from_ts, to_ts, &report)?;
+        report.changes = compute_change_findings(conn, &report)?;
     }
     report.annotations = query_annotations(conn, site_id, report_from, to_ts)?;
     let db_funnels = query_site_funnels_config(conn, site_id)?;
@@ -2520,11 +2716,11 @@ pub fn query_fleet_overview(
 ) -> rusqlite::Result<(Vec<SiteCardData>, Vec<AgentHealthRow>)> {
     // Align current and previous periods identically to `query_site_report_filtered`
     // (N hourly buckets vs N hourly buckets, zero boundary overlap).
-    let hours_count = ((to_ts - from_ts) / 3600).max(1);
-    let to_hour = to_ts - to_ts.rem_euclid(3600);
-    let cur_from = to_hour - (hours_count - 1) * 3600;
-    let prev_to = cur_from - 1;
-    let prev_from = cur_from - hours_count * 3600;
+    let ReportHours {
+        current_start: cur_from,
+        previous_start: prev_from,
+        previous_end: prev_to,
+    } = report_hours(from_ts, to_ts);
 
     let agents = query_agents_with_sites(conn)?;
 
@@ -2728,8 +2924,122 @@ pub fn query_filtered_visitors_timeseries(
     to_ts: i64,
     filter: &ReportFilter,
 ) -> rusqlite::Result<Vec<SliceTimePoint>> {
+    distinct_visitor_buckets(conn, site_id, from_ts, to_ts, filter, 3600)
+}
+
+#[derive(Debug, Serialize)]
+pub struct VisitorSeries {
+    pub points: Vec<SliceTimePoint>,
+    pub step_seconds: i64,
+    pub partial: bool,
+}
+
+/// Dense UTC buckets over the supported portion of a report. Do not sum
+/// hourly distinct counts. Earlier complete UTC days can use daily_visitors,
+/// but partial days and drilldowns require retained raw rows.
+pub fn visitor_series(
+    conn: &Connection,
+    report: &SiteReport,
+    filter: &ReportFilter,
+    raw_since: i64,
+) -> rusqlite::Result<VisitorSeries> {
+    let ov = &report.overview;
+    let (from, to) = (ov.from_ts, ov.to_ts);
+    let span = to - from;
+    let step = if span < 7 * 86400 {
+        3600
+    } else if span < 31 * 86400 {
+        21600
+    } else {
+        86400
+    };
+    let mut effective = filter.clone();
+    effective.verified_only = report.readership.has_browser;
+    let first = from - from.rem_euclid(step);
+    // Increasing retention cannot bring back pruned rows. Only move the
+    // boundary if rollups prove there was earlier traffic (a new site can
+    // legitimately have a long run of zeros before its first event).
+    let oldest: Option<i64> = conn.query_row(
+        "SELECT MIN(ts) FROM raw_events WHERE site_id=?1",
+        [&ov.site_id],
+        |r| r.get(0),
+    )?;
+    let first_hour = oldest.map(|ts| ts - ts.rem_euclid(3600)).unwrap_or(to + 1);
+    let raw_since = if first_hour > raw_since.max(from)
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stats_hourly WHERE site_id=?1
+             AND hour_ts >= ?3 AND hour_ts < ?2 AND pageviews > 0)",
+            params![ov.site_id, first_hour, raw_since.max(from)],
+            |r| r.get::<_, bool>(0),
+        )? {
+        first_hour
+    } else {
+        raw_since
+    };
+    let raw_from = if from >= raw_since {
+        from
+    } else {
+        raw_since + (-raw_since).rem_euclid(step)
+    };
+    let raw = if raw_from <= to {
+        distinct_visitor_buckets(conn, &ov.site_id, raw_from, to, &effective, step)?
+    } else {
+        Vec::new()
+    };
+    let counts: BTreeMap<_, _> = raw.into_iter().map(|p| (p.hour_ts, p.value)).collect();
+
+    let daily = if step == 86400 && !filter.has_drilldown() && from < raw_since {
+        let mut stmt = conn.prepare(
+            "SELECT day, COUNT(*) FROM daily_visitors WHERE site_id=?1
+             AND day BETWEEN ?2 AND ?3 AND (?4=0 OR js_verified=1) GROUP BY day",
+        )?;
+        stmt.query_map(
+            params![
+                ov.site_id,
+                utc_day(from),
+                utc_day(to.min(raw_from - 1)),
+                effective.verified_only
+            ],
+            |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?)),
+        )?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
+        .into()
+    } else {
+        None
+    };
+    let mut partial = false;
+    let mut points = Vec::new();
+    for hour_ts in (first..=to).step_by(step as usize) {
+        let value = if hour_ts.max(from) >= raw_from {
+            counts.get(&hour_ts).copied().unwrap_or(0)
+        } else if let Some(days) = &daily
+            && hour_ts >= from
+            && hour_ts + step - 1 <= to
+        {
+            days.get(&utc_day(hour_ts)).copied().unwrap_or(0)
+        } else {
+            partial = true;
+            continue;
+        };
+        points.push(SliceTimePoint { hour_ts, value });
+    }
+    Ok(VisitorSeries {
+        points,
+        step_seconds: step,
+        partial,
+    })
+}
+
+fn distinct_visitor_buckets(
+    conn: &Connection,
+    site_id: &str,
+    from_ts: i64,
+    to_ts: i64,
+    filter: &ReportFilter,
+    step: i64,
+) -> rusqlite::Result<Vec<SliceTimePoint>> {
     let sql = format!(
-        "SELECT (ts / 3600) * 3600 AS hour_ts, COUNT(DISTINCT visitor_hash)
+        "SELECT (ts / :step) * :step AS hour_ts, COUNT(DISTINCT visitor_hash)
          FROM raw_events
          WHERE site_id = :site_id AND ts BETWEEN :from_ts AND :to_ts
            AND traffic_kind = 'human' AND event_name IS NULL
@@ -2738,7 +3048,7 @@ pub fn query_filtered_visitors_timeseries(
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::named_params! {
-        ":site_id": site_id, ":from_ts": from_ts, ":to_ts": to_ts,
+        ":step":step, ":site_id": site_id, ":from_ts": from_ts, ":to_ts": to_ts,
         ":page": filter.page, ":referrer": filter.referrer, ":country": filter.country,
         ":city": filter.city, ":browser": filter.browser, ":os": filter.os,
         ":device": filter.device, ":utm_source": filter.utm_source, ":utm_campaign": filter.utm_campaign,
